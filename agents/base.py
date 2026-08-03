@@ -2,6 +2,37 @@ import abc
 from typing import List, Dict, Optional, Any
 import time
 
+
+KIMI_FIXED_SAMPLING_PARAMS = {
+    "temperature",
+    "top_p",
+    "presence_penalty",
+    "frequency_penalty",
+}
+
+
+def is_kimi_model(model: str) -> bool:
+    """Return True for Kimi/K3 model identifiers that need Moonshot-compatible handling."""
+    model_lower = (model or "").lower()
+    return "kimi" in model_lower or "moonshot" in model_lower or "k3" in model_lower
+
+
+def combine_prefill_and_content(prefill: str, content: str) -> str:
+    """Merge a prefilled assistant prefix with either a tail-only or full echoed response."""
+    if not prefill:
+        return content or ""
+    if not content:
+        return prefill
+    if content.startswith(prefill):
+        return content
+
+    max_overlap = min(len(prefill), len(content))
+    for size in range(max_overlap, 0, -1):
+        if prefill.endswith(content[:size]):
+            return prefill + content[size:]
+    return prefill + content
+
+
 def is_generation_complete(finish_reason, content):
     # 1. 明确需要继续的唯一情况
     if finish_reason == "length":
@@ -27,12 +58,13 @@ def is_generation_complete(finish_reason, content):
     print(f"[WARN] Unexpected finish_reason '{finish_reason}' with empty content. Treating as complete.")
     return True
 
-def get_full_response(client, model, messages, max_loops=5, max_tokens=32768, temperature=0.7, **kwargs):
+def get_full_response(client, model, messages, max_loops=5, max_tokens=32768,
+                      temperature=0.7, prefill: Optional[str] = None, **kwargs):
     """
     通用自动续写函数（非流式）。
     支持 OpenAI/DeepSeek/Writer 等兼容 OpenAI API 的模型。
     """
-    full_content = ""
+    full_content = prefill or ""
     current_messages = list(messages)
     
     for loop_i in range(max_loops):
@@ -43,13 +75,26 @@ def get_full_response(client, model, messages, max_loops=5, max_tokens=32768, te
         
         try:
             # 构建请求参数
+            loop_prefill = prefill if loop_i == 0 else None
+            send_messages = list(current_messages)
+            if loop_prefill is not None:
+                assistant_msg = {"role": "assistant", "content": loop_prefill}
+                if is_kimi_model(model):
+                    assistant_msg["partial"] = True
+                send_messages.append(assistant_msg)
+
             request_kwargs = {
                 "model": model,
-                "messages": current_messages,
+                "messages": send_messages,
                 "max_tokens": adjusted_max_tokens,
-                "temperature": temperature,
                 **kwargs
             }
+
+            if is_kimi_model(model):
+                for param in KIMI_FIXED_SAMPLING_PARAMS:
+                    request_kwargs.pop(param, None)
+            else:
+                request_kwargs["temperature"] = temperature
             
             # 针对 DeepSeek 启用 thinking（如果未指定）
             if "deepseek" in model.lower() and "extra_body" not in request_kwargs:
@@ -85,7 +130,10 @@ def get_full_response(client, model, messages, max_loops=5, max_tokens=32768, te
             
             # 累积内容
             if content:
-                full_content += content
+                if loop_prefill is not None:
+                    full_content = combine_prefill_and_content(loop_prefill, content)
+                else:
+                    full_content += content
             
             # 检查是否完成
             if is_generation_complete(finish_reason, content):
@@ -94,7 +142,7 @@ def get_full_response(client, model, messages, max_loops=5, max_tokens=32768, te
             
             # 准备续写提示
             print(f"[INFO] [Truncated] Output stopped at {len(full_content)} chars. Requesting continuation...")
-            current_messages.append({"role": "assistant", "content": content})
+            current_messages.append({"role": "assistant", "content": full_content if loop_prefill is not None else content})
             current_messages.append({
                 "role": "user",
                 "content": (
@@ -123,7 +171,8 @@ class BaseAgent(abc.ABC):
     所有 Agent 的基类。
     负责管理 System Prompt、LLM 客户端，并定义统一的 interact 接口。
     """
-    def __init__(self, client: Any, model_name: str = "gpt-4-turbo", temperature: float = 0.7):
+    def __init__(self, client: Any, model_name: str = "gpt-4-turbo",
+                 temperature: float = 0.7, prefill_retries: int = 3):
         """
         初始化 Agent
         
@@ -135,6 +184,7 @@ class BaseAgent(abc.ABC):
         self.client = client
         self.model_name = model_name
         self.temperature = temperature
+        self.prefill_retries = prefill_retries
         self.system_prompt = self._build_system_prompt()
         self._validate_client()
 
@@ -152,8 +202,8 @@ class BaseAgent(abc.ABC):
         pass
 
     def call_llm(
-        self, 
-        user_prompt: str, 
+        self,
+        user_prompt: str,
         temperature: Optional[float] = None,
         max_tokens: int = 32768,
         max_loops: int = 5,
@@ -182,9 +232,8 @@ class BaseAgent(abc.ABC):
         ]
         
         print(f"[INFO] [{self.__class__.__name__}] Calling LLM ({self.model_name}) with temperature={temp}")
-        
-        # 调用带自动续写的生成函数
-        return get_full_response(
+
+        response = get_full_response(
             client=self.client,
             model=self.model_name,
             messages=messages,
@@ -194,10 +243,56 @@ class BaseAgent(abc.ABC):
             **kwargs
         )
 
+        if self._response_is_valid(response):
+            return response
+
+        for attempt in range(self.prefill_retries):
+            recovery_prefill = self._build_response_recovery_prefill(response, user_prompt)
+            if not recovery_prefill:
+                break
+
+            print(f"[INFO] [{self.__class__.__name__}] Attempting prefill recovery {attempt+1}/{self.prefill_retries}")
+            candidate = get_full_response(
+                client=self.client,
+                model=self.model_name,
+                messages=messages,
+                max_tokens=max_tokens,
+                max_loops=max_loops,
+                temperature=temp,
+                prefill=recovery_prefill,
+                **kwargs
+            )
+            response = candidate
+            if self._response_is_valid(response):
+                print(f"[INFO] [{self.__class__.__name__}] Recovered response via prefill continuation")
+                return response
+
+        return response
+
     def generate(self, context: Dict[str, Any]) -> str:
         """标准调用入口，context 包含任务所需的具体信息"""
         user_prompt = self._build_user_prompt(context)
         return self.call_llm(user_prompt)
+
+    @staticmethod
+    def _is_thought_only_response(response_text: str) -> bool:
+        stripped = (response_text or "").strip()
+        if not stripped.startswith("Thought:"):
+            return False
+        lines = [line for line in stripped.splitlines() if line.strip()]
+        return len(lines) == 1 and not any(
+            marker in stripped
+            for marker in ("```", "{", "class ", "def ", "[Problem Formulation]")
+        )
+
+    def _response_is_valid(self, response_text: str) -> bool:
+        """Subclasses can tighten validation for JSON/code/plan formats."""
+        return not self._is_thought_only_response(response_text)
+
+    def _build_response_recovery_prefill(self, response_text: str, user_prompt: str) -> Optional[str]:
+        if self._is_thought_only_response(response_text):
+            return response_text.rstrip() + "\n\n"
+        return None
 
     @abc.abstractmethod
     def _build_user_prompt(self, context: Dict[str, Any]) -> str:

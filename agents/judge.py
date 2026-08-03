@@ -1,6 +1,9 @@
 # agents/judge_agent.py
 
+import json
+
 from .base import BaseAgent
+from utils.text_utils import extract_json
 
 class JudgeAgent(BaseAgent):
     def _build_system_prompt(self) -> str:
@@ -129,3 +132,20 @@ Diagnose the failure using the 4-step protocol.
 
         prompt += "Output STRICT JSON."
         return prompt
+
+    def _response_is_valid(self, response_text: str) -> bool:
+        if not super()._response_is_valid(response_text):
+            return False
+        try:
+            json.loads(extract_json(response_text or ""))
+            return True
+        except Exception:
+            return False
+
+    def _build_response_recovery_prefill(self, response_text: str, user_prompt: str):
+        stripped = (response_text or "").rstrip()
+        if self._is_thought_only_response(response_text):
+            return stripped + "\n\n{"
+        if not self._response_is_valid(response_text):
+            return stripped + ("\n{" if stripped else "{")
+        return super()._build_response_recovery_prefill(response_text, user_prompt)

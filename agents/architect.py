@@ -1,6 +1,7 @@
 
 from typing import Any, Dict
 from .base import BaseAgent
+from utils.text_utils import extract_python
 
 # 4. **Shape Auditing**: You MUST insert `print(f'DEBUG: {func_name} input shape: {x.shape}')` at the start of every method.
 
@@ -115,3 +116,17 @@ class ArchitectAgent(BaseAgent):
                 prompt += f"\n\n### FEEDBACK FROM JUDGE\n{fb_str}"
 
         return prompt
+
+    def _response_is_valid(self, response_text: str) -> bool:
+        if not super()._response_is_valid(response_text):
+            return False
+        code = extract_python(response_text or "")
+        return "class InverseSolver" in code and "def solve" in code
+
+    def _build_response_recovery_prefill(self, response_text: str, user_prompt: str):
+        stripped = (response_text or "").rstrip()
+        if self._is_thought_only_response(response_text):
+            return stripped + "\n\n```python\n"
+        if not self._response_is_valid(response_text):
+            return stripped + ("\n```python\n" if stripped else "```python\n")
+        return super()._build_response_recovery_prefill(response_text, user_prompt)

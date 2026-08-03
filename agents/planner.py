@@ -135,6 +135,11 @@ class PlannerAgent(BaseAgent):
         prompt += "\n\nProduce the [Problem Formulation], [Proposed Strategy], and [Step-by-Step Plan] now."
         return prompt
 
+    def _build_response_recovery_prefill(self, response_text: str, user_prompt: str):
+        if self._is_thought_only_response(response_text):
+            return response_text.rstrip() + "\n\n**[Problem Formulation]**"
+        return super()._build_response_recovery_prefill(response_text, user_prompt)
+
 import re
 import json
 import abc
@@ -183,6 +188,28 @@ REJECT:
 ### YOUR MISSION
 Review against the STRICT checklist above. Output ONLY valid JSON — nothing else."""
 
+    @staticmethod
+    def _json_candidate(raw_response: str) -> str:
+        json_match = re.search(r'\{[\s\S]*\}', raw_response)
+        return json_match.group(0) if json_match else raw_response.strip()
+
+    def _response_is_valid(self, response_text: str) -> bool:
+        if not super()._response_is_valid(response_text):
+            return False
+        try:
+            json.loads(self._json_candidate(response_text))
+            return True
+        except Exception:
+            return False
+
+    def _build_response_recovery_prefill(self, response_text: str, user_prompt: str):
+        stripped = (response_text or "").rstrip()
+        if self._is_thought_only_response(response_text):
+            return stripped + "\n\n{"
+        if not self._response_is_valid(response_text):
+            return stripped + ("\n{" if stripped else "{")
+        return super()._build_response_recovery_prefill(response_text, user_prompt)
+
     def generate(self, context: Dict[str, Any]) -> str:
         """
         Enhanced generate with built-in JSON validation and retry logic.
@@ -196,8 +223,7 @@ Review against the STRICT checklist above. Output ONLY valid JSON — nothing el
             raw_response = super().generate(context)
 
             # 尝试提取 JSON 块（处理 LLM 可能添加的 Markdown 包装）
-            json_match = re.search(r'\{[\s\S]*\}', raw_response)
-            json_candidate = json_match.group(0) if json_match else raw_response.strip()
+            json_candidate = self._json_candidate(raw_response)
 
             try:
                 # 验证 JSON 格式
