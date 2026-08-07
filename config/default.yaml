@@ -34,9 +34,13 @@ code_cleaner:
   data_gen_max_retries: 5
   gt_code_snippet_limit: 4000
   env_setup:
+    backend: "auto"
     conda_path: null
-    envs_dir: "./test_conda_envs"
+    envs_dir: "./test_envs"
     python_version: "3.10"
+    python_executable: null
+    reuse_task_embedded_venv: true
+    task_format: "auto"
     env_prefix: "task_"
     max_fix_retries: 3
     pip_install_timeout: 600

@@ -29,10 +29,11 @@ class ArchitectAgent(BaseAgent):
                 Imports: All imports at the top.
                 Solver Class: class InverseSolver:
                 Main: if __name__ == "__main__":
-                      - Load input data from `data/` (e.g., np.load('data/raw_data.npz') and access keys)
-                      - Load physical parameters from `data/meta_data.json`
-                      - Must include `solver.solve(...)`
-                      - Must include `np.savez('output.npz', ...)` with keys from data layout
+                      - Load input data only from files listed in the DATA LAYOUT / RUNTIME CONTRACT.
+                      - For legacy tasks, this usually means `data/` and saving `output.npz`.
+                      - For AutoSkill tasks, read `visible_data/cases.json`, iterate cases, read public case input files, and save `outputs/{case_id}.npz`.
+                      - Must include `solver.solve(...)` or an equivalent solver invocation.
+                      - Must save outputs with the exact keys, shapes, dtypes, and paths specified in the data layout.
 
                 Output Format:
                 ```python
@@ -46,12 +47,12 @@ class ArchitectAgent(BaseAgent):
                 if __name__ == "__main__":
                     # Load Data
                     # import json
-                    # with open('data/meta_data.json') as f: meta = json.load(f)
-                    # raw = np.load('data/raw_data.npz')
-                    # input_data = raw[list(raw.keys())[0]]
+                    # Follow the runtime contract for public input paths.
+                    # Legacy example: raw = np.load('data/raw_data.npz')
+                    # AutoSkill example: read visible_data/cases.json and loop over cases.
                     # ...
                     # result = solver.solve(input_data)
-                    # np.savez('output.npz', result_key=result)  # use key name from data layout
+                    # Save exactly according to the output contract.
                     pass
                 ```
                 """
@@ -66,6 +67,7 @@ class ArchitectAgent(BaseAgent):
         # Data layout and available packages
         if context.get('data_layout'):
             prompt += f"\n\n### DATA LAYOUT (Available Files)\n{context['data_layout']}"
+            prompt += "\n\nTreat this as the authoritative runtime contract for entrypoint, readable files, and output paths."
         if context.get('package_list'):
             prompt += f"\n\n### AVAILABLE PACKAGES\n{context['package_list']}"
 
@@ -130,3 +132,6 @@ class ArchitectAgent(BaseAgent):
         if not self._response_is_valid(response_text):
             return stripped + ("\n```python\n" if stripped else "```python\n")
         return super()._build_response_recovery_prefill(response_text, user_prompt)
+
+    def _build_initial_prefill(self, user_prompt: str):
+        return "```python\n"

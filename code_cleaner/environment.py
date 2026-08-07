@@ -1,8 +1,9 @@
 """
-code_cleaner/environment.py -- Conda environment setup with LLM-assisted diagnosis.
+code_cleaner/environment.py -- Task environment setup with LLM-assisted diagnosis.
 
 Provides:
   - CondaEnvManager: subprocess-based conda/pip operations (--prefix mode)
+  - VenvEnvManager: subprocess-based venv/pip operations
   - EnvSetupAgent(BaseAgent): LLM-assisted failure diagnosis and fix
 """
 import os
@@ -11,6 +12,7 @@ import json
 import re
 import subprocess
 import platform
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -94,13 +96,82 @@ def _split_torch_packages(requirements: List[str]) -> Tuple[List[str], List[str]
     return torch_pkgs, other_pkgs
 
 
+def is_autoskill_task_dir(task_dir: str) -> bool:
+    """Return True when task_dir follows the AutoSkill standard layout."""
+    root = Path(task_dir)
+    return all(
+        path.exists()
+        for path in (
+            root / "task_manifest.json",
+            root / "output_schema.json",
+            root / "visible_data" / "cases.json",
+            root / "evaluation" / "judge.py",
+        )
+    )
+
+
+def load_autoskill_env_manifest(task_dir: str) -> Optional[Dict[str, Any]]:
+    """Load envs/env_manifest.json if present."""
+    manifest_path = Path(task_dir) / "envs" / "env_manifest.json"
+    if not manifest_path.exists():
+        return None
+    with manifest_path.open("r", encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
+def _platform_key(platform_key: Optional[str] = None) -> str:
+    if platform_key:
+        return platform_key
+    return "windows" if sys.platform == "win32" else "posix"
+
+
+def resolve_autoskill_env_python(
+    task_dir: str,
+    env_name: Optional[str] = None,
+    platform_key: Optional[str] = None,
+    require_exists: bool = True,
+) -> Optional[str]:
+    """Resolve the current platform's Python executable from env_manifest.json."""
+    manifest = load_autoskill_env_manifest(task_dir)
+    if not manifest:
+        return None
+    envs = manifest.get("envs") or {}
+    selected = env_name or manifest.get("default_env") or "runtime"
+    env_info = envs.get(selected) or {}
+    python_map = env_info.get("python") or {}
+    rel_python = python_map.get(_platform_key(platform_key))
+    if not rel_python:
+        return None
+    # Keep the venv entrypoint path itself. Resolving follows bin/python symlinks
+    # to the system interpreter on POSIX, which drops the venv's sys.prefix.
+    python_path = os.path.abspath(os.path.join(task_dir, rel_python))
+    if require_exists and not os.path.isfile(python_path):
+        return None
+    return str(python_path)
+
+
+def resolve_task_requirements_path(task_dir: str, task_format: str = "legacy") -> Optional[str]:
+    """Resolve the best requirements file for a task format."""
+    root = Path(task_dir)
+    if task_format == "autoskill":
+        manifest = load_autoskill_env_manifest(task_dir)
+        if manifest:
+            envs = manifest.get("envs") or {}
+            selected = manifest.get("default_env") or "runtime"
+            req_rel = (envs.get(selected) or {}).get("requirements")
+            if req_rel and (root / req_rel).is_file():
+                return str((root / req_rel).resolve())
+    req = root / "requirements.txt"
+    return str(req.resolve()) if req.is_file() else None
+
+
 # ---------------------------------------------------------------------------
 # CondaEnvManager — pure subprocess wrapper, no LLM dependency
 # ---------------------------------------------------------------------------
 class CondaEnvManager:
     """Manages conda environments using --prefix mode in a user-specified directory."""
 
-    def __init__(self, conda_path: Optional[str] = None, envs_dir: str = "./test_conda_envs",
+    def __init__(self, conda_path: Optional[str] = None, envs_dir: str = "./test_envs",
                  python_version: str = "3.10"):
         self.conda_path = conda_path or self._detect_conda()
         self.envs_dir = os.path.abspath(envs_dir)
@@ -294,6 +365,134 @@ class CondaEnvManager:
         return all(ok for ok, _ in results.values())
 
 
+
+class VenvEnvManager:
+    """Manages Python venv environments."""
+
+    def __init__(
+        self,
+        envs_dir: str = "./test_envs",
+        python_executable: Optional[str] = None,
+        python_version: str = "3.10",
+    ):
+        self.envs_dir = os.path.abspath(envs_dir)
+        self.python_executable = python_executable or sys.executable
+        self.python_version = python_version
+        os.makedirs(self.envs_dir, exist_ok=True)
+
+    def _env_prefix(self, env_name: str) -> str:
+        return os.path.join(self.envs_dir, env_name)
+
+    def _run_cmd(self, cmd: List[str], timeout: int = 600) -> Tuple[bool, str, str]:
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            return result.returncode == 0, result.stdout, result.stderr
+        except subprocess.TimeoutExpired:
+            return False, "", f"TIMEOUT after {timeout}s"
+        except Exception as e:
+            return False, "", str(e)
+
+    def env_exists(self, env_name: str) -> bool:
+        prefix = self._env_prefix(env_name)
+        python = self.get_python_path(env_name)
+        return os.path.isdir(prefix) and os.path.isfile(python)
+
+    def create_env(self, env_name: str) -> str:
+        prefix = self._env_prefix(env_name)
+        _log(f"Creating venv at: {prefix}")
+        ok, _, stderr = self._run_cmd([self.python_executable, "-m", "venv", prefix], timeout=600)
+        if not ok:
+            raise RuntimeError(f"venv create failed:\n{stderr}")
+        python_path = self.get_python_path(env_name)
+        if not os.path.isfile(python_path):
+            raise RuntimeError(f"venv create succeeded but python not found at: {python_path}")
+        _log(f"Environment created. Python: {python_path}")
+        return python_path
+
+    def remove_env(self, env_name: str) -> bool:
+        prefix = self._env_prefix(env_name)
+        if not os.path.isdir(prefix):
+            return True
+        _log(f"Removing environment: {prefix}")
+        try:
+            shutil.rmtree(prefix)
+            return True
+        except Exception as e:
+            _log(f"venv remove failed: {e}")
+            return False
+
+    def get_python_path(self, env_name: str) -> str:
+        prefix = self._env_prefix(env_name)
+        if sys.platform == "win32":
+            return os.path.join(prefix, "Scripts", "python.exe")
+        return f"{Path(prefix).as_posix()}/bin/python"
+
+    def pip_install_from_file(self, python_path: str, requirements_path: str,
+                              timeout: int = 300) -> Tuple[bool, str, str]:
+        _log(f"Installing from {requirements_path}")
+        cmd = [python_path, "-m", "pip", "install", "-r", requirements_path]
+        return self._run_cmd(cmd, timeout=timeout)
+
+    def pip_install(self, python_path: str, packages: List[str],
+                    timeout: int = 300) -> Tuple[bool, str, str]:
+        if not packages:
+            return True, "", ""
+        _log(f"Installing: {', '.join(packages)}")
+        cmd = [python_path, "-m", "pip", "install"] + packages
+        return self._run_cmd(cmd, timeout=timeout)
+
+    def pip_install_torch_cuda(self, python_path: str, torch_packages: List[str],
+                               cuda_index_url: str = "https://download.pytorch.org/whl/cu124",
+                               timeout: int = 600) -> Tuple[bool, str, str]:
+        if not torch_packages:
+            return True, "", ""
+        _log(f"Installing PyTorch packages: {', '.join(torch_packages)}")
+        cmd = [python_path, "-m", "pip", "install"] + torch_packages + ["--index-url", cuda_index_url]
+        return self._run_cmd(cmd, timeout=timeout)
+
+    def pip_install_single(self, python_path: str, package: str,
+                           timeout: int = 120) -> Tuple[bool, str, str]:
+        cmd = [python_path, "-m", "pip", "install", package]
+        return self._run_cmd(cmd, timeout=timeout)
+
+    def verify_imports(self, python_path: str, packages: List[str]) -> Dict[str, Tuple[bool, str]]:
+        results = {}
+        for pkg in packages:
+            pkg_name = extract_package_name(pkg)
+            import_name = _guess_import_name(pkg_name)
+            if import_name is None:
+                results[pkg_name] = (True, "")
+                continue
+            candidates = [import_name]
+            if pkg_name != import_name:
+                candidates.append(pkg_name)
+            original_name = re.split(r"[><=!~\[]", pkg)[0].strip()
+            if original_name not in candidates:
+                candidates.append(original_name)
+
+            ok = False
+            last_err = ""
+            for candidate in candidates:
+                ok, _, stderr = self._run_cmd([python_path, "-c", f"import {candidate}"], timeout=30)
+                if ok:
+                    break
+                last_err = stderr.strip()
+            results[pkg_name] = (ok, last_err if not ok else "")
+        return results
+
+    def get_installed_packages(self, python_path: str) -> str:
+        ok, stdout, _ = self._run_cmd([python_path, "-m", "pip", "list", "--format=columns"], timeout=15)
+        return stdout if ok else ""
+
+    def check_requirements_satisfied(self, python_path: str,
+                                     requirements: List[str]) -> bool:
+        ok, _, _ = self._run_cmd([python_path, "-m", "pip", "check"], timeout=30)
+        if not ok:
+            return False
+        results = self.verify_imports(python_path, requirements)
+        return all(ok for ok, _ in results.values())
+
+
 # ---------------------------------------------------------------------------
 # EnvSetupAgent — LLM-assisted environment diagnosis
 # ---------------------------------------------------------------------------
@@ -303,6 +502,7 @@ class EnvSetupAgent(BaseAgent):
     def __init__(self, client: Any, model_name: str, conda_manager: CondaEnvManager,
                  config: dict = None, temperature: float = 0.0):
         self.conda_manager = conda_manager
+        self.env_manager = conda_manager
         self._config = config or {}
         cc_cfg = self._config.get("code_cleaner", {})
         env_cfg = cc_cfg.get("env_setup", {})
@@ -321,7 +521,7 @@ class EnvSetupAgent(BaseAgent):
     def _build_system_prompt(self) -> str:
         return """You are an expert Python environment configuration specialist.
 
-Your task: Given a list of packages that failed to install or import in a conda
+Your task: Given a list of packages that failed to install or import in a Python
 environment, diagnose the root cause and provide concrete fix actions.
 
 Common failure patterns you should handle:
@@ -358,8 +558,8 @@ Rules:
 - action_type "replace_package": use a different package name
 - action_type "install_dependency": install a missing dependency first
 - action_type "skip": skip this package (it's optional or a meta-package)
-- action_type "conda_install": install via conda instead of pip
-- pre_install_commands: conda commands to run before pip install (for system deps)
+- action_type "conda_install": install via conda instead of pip only when the active backend is conda
+- pre_install_commands: optional environment-manager commands to run before pip install; use conda commands only for conda backends
 - Never suggest installing from unverified sources
 - Be aware of the platform (Windows/Linux) when suggesting fixes"""
 
@@ -413,10 +613,13 @@ Rules:
         for cmd_str in fix_plan.get("pre_install_commands", []):
             _log(f"Running pre-install: {cmd_str}")
             parts = cmd_str.split()
-            # Replace 'conda' with the actual conda path and inject --prefix
+            # Replace 'conda' with the actual conda path when the backend supports it.
             if parts and parts[0] == "conda":
+                if not hasattr(self.env_manager, "conda_path"):
+                    _log("Skipping conda pre-install command for non-conda environment backend.")
+                    continue
                 parts[0] = self.conda_manager.conda_path
-            ok, stdout, stderr = self.conda_manager._run_cmd(parts, timeout=300)
+            ok, stdout, stderr = self.env_manager._run_cmd(parts, timeout=300)
             if ok:
                 applied.append(f"pre_install: {cmd_str}")
             else:
@@ -436,11 +639,14 @@ Rules:
                 continue
 
             if action_type == "conda_install" and replacement:
+                if not hasattr(self.env_manager, "conda_path"):
+                    _log("Skipping conda_install fix for non-conda environment backend.")
+                    continue
                 cmd = [self.conda_manager.conda_path, "install", "--prefix",
                        os.path.dirname(os.path.dirname(python_path) if sys.platform != "win32"
                                        else os.path.dirname(python_path)),
                        replacement, "-y"]
-                ok, _, stderr = self.conda_manager._run_cmd(cmd, timeout=300)
+                ok, _, stderr = self.env_manager._run_cmd(cmd, timeout=300)
                 if ok:
                     applied.append(f"conda_install: {replacement}")
                 else:
@@ -450,7 +656,7 @@ Rules:
             if action_type in ("pin_version", "replace_package", "install_dependency",
                                "install_from_url"):
                 if replacement:
-                    ok, _, stderr = self.conda_manager.pip_install_single(
+                    ok, _, stderr = self.env_manager.pip_install_single(
                         python_path, replacement, timeout=self.pip_timeout
                     )
                     if ok:
@@ -461,14 +667,21 @@ Rules:
         return applied
 
     def setup_single_task(self, task_dir: str, task_name: str,
-                          force_rebuild: bool = False) -> Optional[str]:
-        """Set up conda environment for a single task. Returns python_path or None."""
+                          force_rebuild: bool = False,
+                          task_format: str = "auto",
+                          reuse_task_embedded_venv: bool = True) -> Optional[str]:
+        """Set up an environment for a single task. Returns python_path or None."""
         env_cfg = self._config.get("code_cleaner", {}).get("env_setup", {})
         env_prefix = env_cfg.get("env_prefix", "task_")
         env_name = f"{env_prefix}{task_name}"
 
-        req_path = os.path.join(task_dir, "requirements.txt")
-        if not os.path.isfile(req_path):
+        if task_format == "auto":
+            resolved_format = "autoskill" if is_autoskill_task_dir(task_dir) else "legacy"
+        else:
+            resolved_format = task_format
+
+        req_path = resolve_task_requirements_path(task_dir, resolved_format)
+        if not req_path or not os.path.isfile(req_path):
             _log(f"[{task_name}] No requirements.txt found, skipping.")
             return None
 
@@ -479,18 +692,35 @@ Rules:
 
         _log(f"[{task_name}] Requirements: {', '.join(requirements)}")
 
-        # Check if env already exists
-        if self.conda_manager.env_exists(env_name) and not force_rebuild:
-            python_path = self.conda_manager.get_python_path(env_name)
+        # AutoSkill tasks may ship a platform-specific venv. Reuse it by default.
+        embedded_python = None
+        if resolved_format == "autoskill" and reuse_task_embedded_venv and not force_rebuild:
+            embedded_python = resolve_autoskill_env_python(task_dir)
+            if embedded_python:
+                _log(f"[{task_name}] Reusing AutoSkill embedded venv: {embedded_python}")
+                if self.env_manager.check_requirements_satisfied(embedded_python, requirements):
+                    _log(f"[{task_name}] All dependencies satisfied. Skipping.")
+                    return embedded_python
+                _log(f"[{task_name}] Embedded venv dependencies incomplete. Will install missing packages.")
+                python_path = embedded_python
+            else:
+                _log(f"[{task_name}] AutoSkill embedded venv not found for this platform. Creating managed venv.")
+                python_path = None
+        else:
+            python_path = None
+
+        # Check if managed env already exists
+        if python_path is None and self.env_manager.env_exists(env_name) and not force_rebuild:
+            python_path = self.env_manager.get_python_path(env_name)
             _log(f"[{task_name}] Environment exists. Checking dependencies...")
-            if self.conda_manager.check_requirements_satisfied(python_path, requirements):
+            if self.env_manager.check_requirements_satisfied(python_path, requirements):
                 _log(f"[{task_name}] All dependencies satisfied. Skipping.")
                 return python_path
             _log(f"[{task_name}] Dependencies incomplete. Will install missing packages.")
-        else:
-            if force_rebuild and self.conda_manager.env_exists(env_name):
-                self.conda_manager.remove_env(env_name)
-            python_path = self.conda_manager.create_env(env_name)
+        elif python_path is None:
+            if force_rebuild and self.env_manager.env_exists(env_name):
+                self.env_manager.remove_env(env_name)
+            python_path = self.env_manager.create_env(env_name)
 
         # Install requirements — handle torch packages with CUDA index separately
         torch_pkgs, other_pkgs = _split_torch_packages(requirements)
@@ -498,7 +728,7 @@ Rules:
 
         if torch_pkgs:
             _log(f"[{task_name}] Installing PyTorch with CUDA support...")
-            ok_t, _, stderr_t = self.conda_manager.pip_install_torch_cuda(
+            ok_t, _, stderr_t = self.env_manager.pip_install_torch_cuda(
                 python_path, torch_pkgs, cuda_index_url=torch_cuda_index, timeout=self.pip_timeout
             )
             if not ok_t:
@@ -506,7 +736,7 @@ Rules:
                 # Fallback: try without CUDA index
                 _log(f"[{task_name}] Falling back to default PyTorch install...")
                 for spec in torch_pkgs:
-                    self.conda_manager.pip_install_single(python_path, spec, timeout=self.pip_timeout)
+                    self.env_manager.pip_install_single(python_path, spec, timeout=self.pip_timeout)
 
         if other_pkgs:
             # Write a temporary requirements file without torch packages
@@ -514,27 +744,27 @@ Rules:
             with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
                 tmp.write("\n".join(other_pkgs) + "\n")
                 tmp_path = tmp.name
-            ok, stdout, stderr = self.conda_manager.pip_install_from_file(
+            ok, stdout, stderr = self.env_manager.pip_install_from_file(
                 python_path, tmp_path, timeout=self.pip_timeout
             )
             os.unlink(tmp_path)
             if not ok:
                 _log(f"[{task_name}] Batch install failed. Trying individual packages...")
                 for spec in other_pkgs:
-                    ok_s, _, err_s = self.conda_manager.pip_install_single(
+                    ok_s, _, err_s = self.env_manager.pip_install_single(
                         python_path, spec, timeout=self.pip_timeout
                     )
                     if not ok_s:
                         _log(f"[{task_name}] Failed: {spec} -> {err_s[:200]}")
         elif not torch_pkgs:
             # No packages at all (shouldn't happen, but just in case)
-            ok, stdout, stderr = self.conda_manager.pip_install_from_file(
+            ok, stdout, stderr = self.env_manager.pip_install_from_file(
                 python_path, req_path, timeout=self.pip_timeout
             )
             if not ok:
                 _log(f"[{task_name}] Batch install failed. Trying individual packages...")
                 for spec in requirements:
-                    ok_s, _, err_s = self.conda_manager.pip_install_single(
+                    ok_s, _, err_s = self.env_manager.pip_install_single(
                         python_path, spec, timeout=self.pip_timeout
                     )
                     if not ok_s:
@@ -550,7 +780,7 @@ Rules:
         # Verify imports
         previous_attempts = []
         for attempt in range(self.max_fix_retries + 1):
-            results = self.conda_manager.verify_imports(python_path, requirements)
+            results = self.env_manager.verify_imports(python_path, requirements)
             failed = {pkg: err for pkg, (ok, err) in results.items() if not ok}
 
             if not failed:
@@ -574,10 +804,10 @@ Rules:
                     req_text = f.read()
 
                 failed_list = [{"name": pkg, "error": err} for pkg, err in failed.items()]
-                installed = self.conda_manager.get_installed_packages(python_path)
+                installed = self.env_manager.get_installed_packages(python_path)
 
                 # Get python version
-                ok_v, py_ver, _ = self.conda_manager._run_cmd(
+                ok_v, py_ver, _ = self.env_manager._run_cmd(
                     [python_path, "--version"], timeout=10
                 )
                 python_version = py_ver.strip() if ok_v else "unknown"
@@ -600,7 +830,7 @@ Rules:
                 _log(f"[{task_name}] LLM diagnosis failed: {e}. Continuing without fix.")
 
         # Final status
-        final_results = self.conda_manager.verify_imports(python_path, requirements)
+        final_results = self.env_manager.verify_imports(python_path, requirements)
         final_failed = {pkg: err for pkg, (ok, err) in final_results.items() if not ok}
         if final_failed:
             _log(f"[{task_name}] WARNING: {len(final_failed)} packages still failing: "
@@ -610,17 +840,23 @@ Rules:
 
     def setup_all_tasks(self, tasks_dir: str,
                         force_rebuild: bool = False,
-                        task_filter: Optional[List[str]] = None) -> Dict[str, Optional[str]]:
+                        task_filter: Optional[List[str]] = None,
+                        task_format: str = "auto",
+                        reuse_task_embedded_venv: bool = True) -> Dict[str, Optional[str]]:
         """Set up environments for all tasks. Returns {task_name: python_path}."""
         tasks_dir = os.path.abspath(tasks_dir)
         if not os.path.isdir(tasks_dir):
             raise FileNotFoundError(f"Tasks directory not found: {tasks_dir}")
 
-        # Scan for task folders with requirements.txt
+        # Scan for task folders with requirements or AutoSkill manifests.
         task_folders = []
         for entry in sorted(os.listdir(tasks_dir)):
             full_path = os.path.join(tasks_dir, entry)
-            if os.path.isdir(full_path) and os.path.isfile(os.path.join(full_path, "requirements.txt")):
+            if not os.path.isdir(full_path):
+                continue
+            has_requirements = os.path.isfile(os.path.join(full_path, "requirements.txt"))
+            has_autoskill = is_autoskill_task_dir(full_path)
+            if has_requirements or has_autoskill:
                 task_folders.append((entry, full_path))
 
         if task_filter:
@@ -634,7 +870,13 @@ Rules:
             _log(f"Setting up: {task_name}")
             _log(f"{'='*50}")
             try:
-                python_path = self.setup_single_task(task_dir, task_name, force_rebuild)
+                python_path = self.setup_single_task(
+                    task_dir,
+                    task_name,
+                    force_rebuild,
+                    task_format=task_format,
+                    reuse_task_embedded_venv=reuse_task_embedded_venv,
+                )
                 results[task_name] = python_path
             except Exception as e:
                 _log(f"[{task_name}] FATAL ERROR: {e}")

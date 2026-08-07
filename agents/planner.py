@@ -9,6 +9,12 @@ class PlannerAgent(BaseAgent):
     PlannerAgent: 负责将自然语言的任务描述转化为具体的数学模型和算法步骤。
     它是整个 Inverse Problem 求解的大脑。
     """
+    REQUIRED_PLAN_SECTIONS = (
+        "Problem Formulation",
+        "Proposed Strategy",
+        "Step-by-Step Plan",
+    )
+
     def _build_system_prompt(self) -> str:
         return """You are a Principal Scientist in Computational Imaging and Inverse Problems.
                 Your Goal: Formulate a rigorous mathematical and algorithmic plan to solve the user's task.
@@ -20,7 +26,7 @@ class PlannerAgent(BaseAgent):
                 - For non-linear/complex priors: Consider Deep Unrolling (Algorithm Unrolling) or End-to-End CNNs (UNet/ResNet).
                 - *Constraint*: Prefer stability and standard implementation over experimental papers.
                 3. **Dimensionality Awareness**: Mentally check the input and output shapes. If Input is (B, C, H, W), ensure the operations preserve or transform dimensions correctly.
-                4. **Self-Contained**: The solution must only use files from `data/` directory for input data and `data/meta_data.json` for physical parameters. For `.npz` files, load with `np.load()` and access the correct key. No external files (.tif, .yaml, .h5, .csv, .mat) should be assumed. The data layout and available packages will be provided in the context.
+                4. **Self-Contained Runtime Contract**: The solution must only use files listed in the DATA LAYOUT / RUNTIME CONTRACT context. For legacy tasks this is usually `data/` and `data/meta_data.json`; for AutoSkill tasks this is `visible_data/cases.json` plus public case files. Do NOT read private evaluation paths such as `evaluation/`, `evaluation/data/`, `std_code/`, or ground truth files unless they are explicitly listed as public inputs. Save outputs exactly according to the output contract in the data layout.
                 5. **Simplicity First**: Prefer well-understood classical algorithms that are straightforward to implement in <200 lines of Python. Avoid complex deep learning architectures unless explicitly needed.
                 6. **Hyperparameter Scale Awareness**:
                    - Check meta_data.json for output scale hints.
@@ -73,6 +79,7 @@ class PlannerAgent(BaseAgent):
         # Data layout and environment info
         if context.get('data_layout'):
             prompt += f"\n### DATA LAYOUT (Available Files)\n{context['data_layout']}\n"
+            prompt += "\nUse only the files listed above and save outputs exactly as specified there.\n"
         if context.get('package_list'):
             prompt += f"\n### AVAILABLE PACKAGES\n{context['package_list']}\n"
 
@@ -135,10 +142,45 @@ class PlannerAgent(BaseAgent):
         prompt += "\n\nProduce the [Problem Formulation], [Proposed Strategy], and [Step-by-Step Plan] now."
         return prompt
 
+    def _response_is_valid(self, response_text: str) -> bool:
+        if not super()._response_is_valid(response_text):
+            return False
+
+        text = (response_text or "").strip()
+        if len(text) < 120:
+            return False
+
+        section_count = 0
+        for section in self.REQUIRED_PLAN_SECTIONS:
+            if re.search(rf"\[{re.escape(section)}\]", text, flags=re.IGNORECASE):
+                section_count += 1
+        if section_count < len(self.REQUIRED_PLAN_SECTIONS):
+            return False
+
+        body = text
+        for section in self.REQUIRED_PLAN_SECTIONS:
+            body = re.sub(rf"\**\[{re.escape(section)}\]\**", " ", body, flags=re.IGNORECASE)
+        return len(re.findall(r"[A-Za-z0-9_]+", body)) >= 20
+
+    def call_llm(self, *args, **kwargs) -> str:
+        response = super().call_llm(*args, **kwargs)
+        if self._response_is_valid(response):
+            return response
+        snippet = (response or "").replace("\n", " ")[:200]
+        raise RuntimeError(
+            "Planner failed to produce a valid plan after prefill recovery; "
+            f"response_chars={len(response or '')}; snippet={snippet!r}"
+        )
+
     def _build_response_recovery_prefill(self, response_text: str, user_prompt: str):
+        if not (response_text or "").strip():
+            return "**[Problem Formulation]**"
         if self._is_thought_only_response(response_text):
             return response_text.rstrip() + "\n\n**[Problem Formulation]**"
         return super()._build_response_recovery_prefill(response_text, user_prompt)
+
+    def _build_initial_prefill(self, user_prompt: str):
+        return "**[Problem Formulation]**"
 
 import re
 import json
@@ -209,6 +251,9 @@ Review against the STRICT checklist above. Output ONLY valid JSON — nothing el
         if not self._response_is_valid(response_text):
             return stripped + ("\n{" if stripped else "{")
         return super()._build_response_recovery_prefill(response_text, user_prompt)
+
+    def _build_initial_prefill(self, user_prompt: str):
+        return "{"
 
     def generate(self, context: Dict[str, Any]) -> str:
         """

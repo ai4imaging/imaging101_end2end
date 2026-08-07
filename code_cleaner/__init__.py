@@ -6,4 +6,4 @@ Three-phase pipeline:
   2. Code cleaning              (cleaner.py, llm_synthesizer.py, facade.py)
   3. Test script generation      (test_harness.py)
 """
-from .environment import CondaEnvManager, EnvSetupAgent
+from .environment import CondaEnvManager, EnvSetupAgent, VenvEnvManager

@@ -1,11 +1,12 @@
 """
 core/workflow.py -- Main pipeline workflow.
 
-Assumes the sandbox is pre-configured with:
-  - data/gt_output.npy, data/input_data/, data/meta_data.json
-  - eval_script.py
+Assumes the sandbox is pre-configured by a task adapter. Legacy tasks expose
+data/ plus eval_script.py; AutoSkill tasks expose visible_data/, work/main.py,
+outputs/, and a native judge.
 Starts from task_description -> Planner -> Critic -> Architect -> Coder -> Execute -> Judge.
-Evaluates using NCC (Normalized Cross-Correlation) and NRMSE (Normalized RMSE).
+Legacy evaluation uses generated metrics scripts; AutoSkill evaluation delegates
+to the task's judge.py.
 
 Trajectory recording:
   - Each round (Planner->...->Judge) is recorded as a RoundTrajectory.
@@ -28,10 +29,64 @@ from utils.text_utils import extract_json, extract_python
 class PipelineWorkflow(WorkflowBase):
     def __init__(self, task_name: str, task_desc: str, sandbox_dir: str, python_path: str,
                  client: Any, model_name: str, config: dict = None, skill_manager: Any = None,
-                 max_retries: int = None, eval_thresholds: dict = None, task_dir: str = None):
+                 max_retries: int = None, eval_thresholds: dict = None, task_dir: str = None,
+                 solution_relpath: str = "solver.py", evaluator: Any = None,
+                 output_contract: dict = None, task_format: str = "legacy",
+                 data_layout_override: str = None):
         super().__init__(task_name, task_desc, sandbox_dir, python_path, client, model_name,
                          config, skill_manager, max_retries, eval_thresholds=eval_thresholds,
                          task_dir=task_dir)
+        self.solution_relpath = solution_relpath or "solver.py"
+        self.evaluator = evaluator
+        self.output_contract = output_contract or {}
+        self.task_format = task_format or "legacy"
+        self.data_layout_override = data_layout_override
+        self._last_eval_result = None
+
+    def _solution_path(self) -> str:
+        return os.path.join(self.sandbox_dir, self.solution_relpath)
+
+    def _write_solution_file(self, code: str) -> None:
+        path = self._solution_path()
+        os.makedirs(os.path.dirname(path) or self.sandbox_dir, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code)
+
+    def _clear_previous_outputs(self) -> None:
+        if self.task_format == "autoskill":
+            outputs_dir = os.path.join(self.sandbox_dir, "outputs")
+            os.makedirs(outputs_dir, exist_ok=True)
+            for fname in os.listdir(outputs_dir):
+                path = os.path.join(outputs_dir, fname)
+                if os.path.isfile(path) and fname.endswith(".npz"):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            return
+        for fname in ("output.npz", "output.npy"):
+            path = os.path.join(self.sandbox_dir, fname)
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    def _save_best_outputs(self, iter_id: int, primary_score: float) -> None:
+        if self.task_format == "autoskill":
+            src_dir = os.path.join(self.sandbox_dir, "outputs")
+            best_dir = os.path.join(self.sandbox_dir, "best_outputs")
+            if os.path.isdir(src_dir):
+                if os.path.isdir(best_dir):
+                    shutil.rmtree(best_dir)
+                shutil.copytree(src_dir, best_dir)
+                self._log(f"  Best outputs saved (iter {iter_id}, score={primary_score:.4f})")
+            return
+        best_path = os.path.join(self.sandbox_dir, "best_output.npz")
+        src_path = os.path.join(self.sandbox_dir, "output.npz")
+        if os.path.exists(src_path):
+            shutil.copy2(src_path, best_path)
+            self._log(f"  Best result saved (iter {iter_id}, score={primary_score:.4f})")
 
     def run(self) -> bool:
         self.input_shape, self.output_shape = self._load_data_shapes()
@@ -168,20 +223,17 @@ class PipelineWorkflow(WorkflowBase):
                     self._record_step(iter_id, "Coder", input_data=ctx,
                                       output_data={"task_type": task_type, "target": task_name_item, "code": self.current_code})
                     self.current_code = extract_python(self.current_code)
-                    with open(os.path.join(self.sandbox_dir, "solver.py"), "w", encoding="utf-8") as f:
-                        f.write(self.current_code)
+                    self._write_solution_file(self.current_code)
 
                 self.current_code = extract_python(self.current_code)
-                with open(os.path.join(self.sandbox_dir, "solver.py"), "w", encoding="utf-8") as f:
-                    f.write(self.current_code)
+                self._write_solution_file(self.current_code)
 
                 self._record_round_agent("Coder", self.current_code)
 
                 # Structural validation (nested classes, orphaned methods, etc.)
                 self.current_code, struct_issues = self._structural_validate_and_fix(self.current_code)
                 if struct_issues:
-                    with open(os.path.join(self.sandbox_dir, "solver.py"), "w", encoding="utf-8") as f:
-                        f.write(self.current_code)
+                    self._write_solution_file(self.current_code)
 
                 syntax_ok = self._syntax_check_loop(iter_id)
                 if not syntax_ok:
@@ -197,22 +249,22 @@ class PipelineWorkflow(WorkflowBase):
             # ==================== Execution & Judge ====================
             if ticket == "Execution":
                 self._log(">>> [System] Executing...")
+                self._last_eval_result = None
+                self._clear_previous_outputs()
                 output_file = os.path.join(self.sandbox_dir, "output.npz")
                 npy_file = os.path.join(self.sandbox_dir, "output.npy")
-                for f in (output_file, npy_file):
-                    if os.path.exists(f):
-                        try:
-                            os.remove(f)
-                        except OSError:
-                            pass
 
-                success, stdout, stderr = run_cmd(self.python_path, self.sandbox_dir, "solver.py", timeout=self.execution_timeout)
+                success, stdout, stderr = run_cmd(
+                    self.python_path,
+                    self.sandbox_dir,
+                    self.solution_relpath,
+                    timeout=self.execution_timeout,
+                )
 
                 if not success and stderr:
                     success, stdout, stderr = self._quick_fix(success, stdout, stderr)
 
-                # Recover from timeout if solver saved a checkpoint output.npz
-                if not success and "TIMEOUT" in stderr:
+                if not success and "TIMEOUT" in stderr and self.task_format != "autoskill":
                     if os.path.exists(output_file):
                         self._log("  Execution timed out, but checkpoint output.npz found. Treating as partial success.")
                         success = True
@@ -223,42 +275,57 @@ class PipelineWorkflow(WorkflowBase):
 
                 metrics = None
                 eval_success = False
+                eval_result = None
+                outputs_dir = os.path.join(self.sandbox_dir, "outputs")
+                autoskill_has_output = (
+                    self.task_format == "autoskill"
+                    and os.path.isdir(outputs_dir)
+                    and any(fname.endswith(".npz") for fname in os.listdir(outputs_dir))
+                )
 
-                if success:
-                    # Backward compat: auto-convert output.npy → output.npz
-                    if not os.path.exists(output_file) and os.path.exists(npy_file):
+                if success or autoskill_has_output:
+                    if self.task_format != "autoskill" and not os.path.exists(output_file) and os.path.exists(npy_file):
                         import numpy as np
                         arr = np.load(npy_file, allow_pickle=True)
                         np.savez(output_file, output=arr)
-                        self._log("  Auto-converted output.npy → output.npz (key='output')")
+                        self._log("  Auto-converted output.npy -> output.npz (key='output')")
 
-                    self._log("  Execution success. Running eval...")
-                    self._auto_fix_output_shape()
-                    e_ok, e_out, e_err = run_cmd(self.python_path, self.sandbox_dir, "eval_script.py", args=["output.npz"])
-                    if e_ok:
-                        try:
-                            metrics = json.loads(e_out)
-                            eval_success = True
+                    self._log("  Running evaluation...")
+                    if self.evaluator is not None:
+                        eval_result = self.evaluator.evaluate(self.python_path, self.sandbox_dir)
+                        self._last_eval_result = eval_result
+                        metrics = eval_result.metrics
+                        eval_success = eval_result.eval_success
+                        logs += f"\n\nEVAL STDOUT:\n{eval_result.stdout}\n\nEVAL STDERR:\n{eval_result.stderr}"
+                        if eval_success:
                             self._log(f"  Metrics: {metrics}")
-                        except Exception:
-                            logs += f"\n\n[Eval Error] JSON parse failed: {e_out}"
+                        else:
+                            logs += "\n\n[Eval Error] Evaluator failed."
                     else:
-                        logs += f"\n\n[Eval Error] Script failed: {e_err}"
+                        self._auto_fix_output_shape()
+                        e_ok, e_out, e_err = run_cmd(self.python_path, self.sandbox_dir, "eval_script.py", args=["output.npz"])
+                        if e_ok:
+                            try:
+                                metrics = json.loads(e_out)
+                                eval_success = True
+                                self._log(f"  Metrics: {metrics}")
+                            except Exception:
+                                logs += f"\n\n[Eval Error] JSON parse failed: {e_out}"
+                        else:
+                            logs += f"\n\n[Eval Error] Script failed: {e_err}"
                 else:
                     self._log(f"  Execution failed: {stderr}")
 
-                self._record_step(iter_id, "Execution", input_data="solver.py",
+                self._record_step(iter_id, "Execution", input_data=self.solution_relpath,
                                   output_data={"success": success, "eval_success": eval_success, "metrics": metrics})
                 self._record_round_execution(success, stdout, stderr, metrics)
 
                 if eval_success and metrics:
-                    # Check for missing required metrics — regenerate eval_script if needed
-                    missing = self._detect_missing_metrics(metrics)
+                    missing = [] if self.task_format == "autoskill" else self._detect_missing_metrics(metrics)
                     if missing:
                         self._log(f"  [System] Required metrics missing: {missing}")
                         regen_ok = self._regenerate_eval_script(missing, metrics)
                         if regen_ok:
-                            # Re-run eval with regenerated script
                             e_ok, e_out, e_err = run_cmd(self.python_path, self.sandbox_dir, "eval_script.py", args=["output.npz"])
                             if e_ok:
                                 try:
@@ -269,53 +336,44 @@ class PipelineWorkflow(WorkflowBase):
                             else:
                                 self._log(f"  [Eval Error] Regenerated script failed: {e_err}")
 
-                    passed = self._check_threshold(metrics)
+                    if self.task_format == "autoskill" and eval_result is not None:
+                        passed = eval_result.passed
+                    else:
+                        passed = self._check_threshold(metrics)
 
-                    # Determine primary metric for best-result tracking
                     primary_score = self._get_primary_score(metrics)
 
-                    # --- Metric Regression Guard ---
-                    # Only protect good solutions (score >= 0.5). For poor initial solutions,
-                    # exploration is more valuable than preservation.
                     regression_detected = False
-                    if self.best_primary_score >= 0.5:  # Only apply when we have a working solution
-                        # Detect significant regression: score dropped by >50% or sign flipped
+                    if self.best_primary_score >= 0.5:
                         is_regression = False
                         if self.best_primary_score > 0 and primary_score < self.best_primary_score * 0.5:
-                            is_regression = True  # Positive score dropped by >50%
+                            is_regression = True
                         elif self.best_primary_score > 0 and primary_score < 0:
-                            is_regression = True  # Score flipped from positive to negative
+                            is_regression = True
                         elif self.best_primary_score < 0 and primary_score < self.best_primary_score * 1.5:
-                            is_regression = True  # Negative score got worse by >50%
+                            is_regression = True
 
                         if is_regression:
                             self._log(f"  REGRESSION: score={primary_score:.4f} << best={self.best_primary_score:.4f} (iter {self.best_iteration}). Reverting to best code.")
                             regression_detected = True
-                            # Find and restore the best solver code from snapshot
                             best_solver_path = self._find_best_solver_artifact()
                             if best_solver_path:
                                 with open(best_solver_path, "r", encoding="utf-8") as bf:
                                     self.current_code = bf.read()
-                                with open(os.path.join(self.sandbox_dir, "solver.py"), "w", encoding="utf-8") as f:
-                                    f.write(self.current_code)
-                                self._log(f"  Reverted solver.py to iter {self.best_iteration} code.")
+                                self._write_solution_file(self.current_code)
+                                self._log(f"  Reverted {self.solution_relpath} to iter {self.best_iteration} code.")
                             logs += (f"\n\nREGRESSION DETECTED: Current score={primary_score:.4f} is much worse "
                                      f"than best score={self.best_primary_score:.4f} (iter {self.best_iteration}). "
                                      f"Code has been reverted to the best version. "
                                      f"Make a SMALL, CONSERVATIVE change to improve upon the best result.")
 
-                    # Track best result across iterations
                     if (passed and not self.best_passed) or \
                        (passed == self.best_passed and primary_score > self.best_primary_score):
                         self.best_primary_score = primary_score
                         self.best_iteration = iter_id
                         self.best_passed = passed
                         self.best_metrics = metrics.copy()
-                        best_path = os.path.join(self.sandbox_dir, "best_output.npz")
-                        src_path = os.path.join(self.sandbox_dir, "output.npz")
-                        if os.path.exists(src_path):
-                            shutil.copy2(src_path, best_path)
-                            self._log(f"  Best result saved (iter {iter_id}, score={primary_score:.4f})")
+                        self._save_best_outputs(iter_id, primary_score)
 
                     if passed:
                         self._finalize_round(success=True)
@@ -345,6 +403,8 @@ class PipelineWorkflow(WorkflowBase):
     # ---- helpers ----
     def _load_data_shapes(self):
         """Load input/output shapes from sandbox dataset."""
+        if self.task_format == "autoskill":
+            return None, None
         input_shape = None
         output_shape = None
         data_dir = os.path.join(self.sandbox_dir, "data")
@@ -383,6 +443,9 @@ class PipelineWorkflow(WorkflowBase):
 
     def _build_data_layout(self) -> str:
         """Scan sandbox data/ and build a human-readable layout string for agent context."""
+        if self.data_layout_override:
+            self._log(f"  Data layout: {self.data_layout_override}")
+            return self.data_layout_override
         data_dir = os.path.join(self.sandbox_dir, "data")
         parts = []
 
@@ -567,7 +630,7 @@ class PipelineWorkflow(WorkflowBase):
     def _syntax_check_loop(self, iter_id: int) -> bool:
         max_syn = 5
         for attempt in range(max_syn):
-            ok, _, err = run_cmd(self.python_path, self.sandbox_dir, "solver.py",
+            ok, _, err = run_cmd(self.python_path, self.sandbox_dir, self.solution_relpath,
                                  check_syntax_only=True, syntax_check_timeout=self.syntax_check_timeout)
             if ok:
                 self._log(f"  Syntax OK (attempt {attempt+1})")
@@ -594,8 +657,7 @@ class PipelineWorkflow(WorkflowBase):
                 }
             ctx = self._build_context_with_memory(ctx, "Coder", "Coder")
             self.current_code = extract_python(self.coder.implement_and_merge(ctx))
-            with open(os.path.join(self.sandbox_dir, "solver.py"), "w", encoding="utf-8") as f:
-                f.write(self.current_code)
+            self._write_solution_file(self.current_code)
             self._record_step(iter_id, "Coder", input_data=ctx,
                               output_data={"task_type": "syntax_fix", "error": err, "code": self.current_code})
 
@@ -643,9 +705,8 @@ class PipelineWorkflow(WorkflowBase):
                 }
                 ctx = self._build_context_with_memory(ctx, "Coder", "Coder")
                 self.current_code = extract_python(self.coder.implement_and_merge(ctx))
-                with open(os.path.join(self.sandbox_dir, "solver.py"), "w", encoding="utf-8") as f:
-                    f.write(self.current_code)
-                return run_cmd(self.python_path, self.sandbox_dir, "solver.py", timeout=self.execution_timeout)
+                self._write_solution_file(self.current_code)
+                return run_cmd(self.python_path, self.sandbox_dir, self.solution_relpath, timeout=self.execution_timeout)
         return success, stdout, stderr
 
     def _auto_fix_output_shape(self):
@@ -906,6 +967,12 @@ class PipelineWorkflow(WorkflowBase):
         Returns -inf for NaN/Inf values so they never count as "best".
         """
         import math
+        if isinstance(metrics, dict) and "_primary_score" in metrics:
+            try:
+                score = float(metrics["_primary_score"])
+                return score if not (math.isnan(score) or math.isinf(score)) else float("-inf")
+            except (TypeError, ValueError):
+                return float("-inf")
         LOWER_IS_BETTER = ("nrmse", "error", "mae", "fwhm", "lateral", "axial")
         eval_boundaries = getattr(self, '_eval_boundaries', {})
         if eval_boundaries:
@@ -943,6 +1010,9 @@ class PipelineWorkflow(WorkflowBase):
                 "package_list": self.package_list,
                 "plan": getattr(self, 'current_plan', None),
                 "eval_thresholds": self._format_eval_thresholds(),
+                "evaluation_mode": "autoskill_judge" if self.task_format == "autoskill" else "eval_script",
+                "output_contract": self.output_contract,
+                "raw_evaluation_result": getattr(getattr(self, "_last_eval_result", None), "raw_result", None),
             },
             agent_role="Judge",
             current_ticket="Judge",
@@ -1082,13 +1152,13 @@ class PipelineWorkflow(WorkflowBase):
             # 0. Generate code diff analysis report (if reference code exists)
             code_diff_report = ""
             solver_code = ""
-            solver_path = os.path.join(self.sandbox_dir, "solver.py")
+            solver_path = self._solution_path()
             if os.path.isfile(solver_path):
                 try:
                     with open(solver_path, "r", encoding="utf-8") as f:
                         solver_code = f.read()
                 except Exception as e:
-                    self._log(f"  [Skills] Failed to read solver.py: {e}")
+                    self._log(f"  [Skills] Failed to read {self.solution_relpath}: {e}")
 
             if self.task_dir and solver_code:
                 from agents.code_diff_analyzer import CodeDiffAnalyzerAgent, load_reference_code
@@ -1170,6 +1240,9 @@ class PipelineWorkflow(WorkflowBase):
         Priority: run task-specific visualize_output.py if it exists,
         fallback to generic GT-vs-output comparison.
         """
+        if self.task_format == "autoskill":
+            self._log("  [Viz] AutoSkill outputs use outputs/{case_id}.npz; skipping legacy visualization.")
+            return
         viz_dir = os.path.join(self.sandbox_dir, "visualization")
         os.makedirs(viz_dir, exist_ok=True)
 
@@ -1358,10 +1431,19 @@ class PipelineWorkflow(WorkflowBase):
         if self._current_round:
             self._finalize_round(success=False)
         # Restore best result if available
-        best_path = os.path.join(self.sandbox_dir, "best_output.npz")
-        output_path = os.path.join(self.sandbox_dir, "output.npz")
+        if self.task_format == "autoskill":
+            best_path = os.path.join(self.sandbox_dir, "best_outputs")
+            output_path = os.path.join(self.sandbox_dir, "outputs")
+            if os.path.isdir(best_path):
+                if os.path.isdir(output_path):
+                    shutil.rmtree(output_path)
+                shutil.copytree(best_path, output_path)
+        else:
+            best_path = os.path.join(self.sandbox_dir, "best_output.npz")
+            output_path = os.path.join(self.sandbox_dir, "output.npz")
+            if os.path.exists(best_path):
+                shutil.copy2(best_path, output_path)
         if os.path.exists(best_path):
-            shutil.copy2(best_path, output_path)
             metrics_str = ", ".join(f"{k}={v:.4f}" if isinstance(v, (int, float)) else f"{k}={v}"
                                      for k, v in (self.best_metrics or {}).items())
             self._log(f"  Restored best result from iter {self.best_iteration} "

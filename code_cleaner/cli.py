@@ -2,7 +2,7 @@
 code_cleaner/cli.py -- CLI entry point for the code_cleaner module.
 
 Usage:
-    python -m code_cleaner.cli env-setup --tasks-dir data/tasks --envs-dir ./test_conda_envs
+    python -m code_cleaner.cli env-setup --tasks-dir data/tasks --envs-dir ./test_envs
     python -m code_cleaner.cli env-setup --help
 """
 import os
@@ -29,24 +29,40 @@ def run_env_setup(args):
     """Execute the environment setup command."""
     from utils.config_loader import load_config
     from utils.llm_client import create_client
-    from code_cleaner.environment import CondaEnvManager, EnvSetupAgent
+    from code_cleaner.environment import CondaEnvManager, EnvSetupAgent, VenvEnvManager
+    from core.task_adapters import detect_task_format
 
     config = load_config(args.config)
     cc_cfg = config.get("code_cleaner", {})
     env_cfg = cc_cfg.get("env_setup", {})
 
     # Resolve parameters: CLI args > config > defaults
-    envs_dir = args.envs_dir or env_cfg.get("envs_dir", "./test_conda_envs")
+    envs_dir = args.envs_dir or env_cfg.get("envs_dir", "./test_envs")
     conda_path = args.conda_path or env_cfg.get("conda_path")
     python_version = args.python_version or env_cfg.get("python_version", "3.10")
     force_rebuild = args.force_rebuild or cc_cfg.get("force_rebuild_env", False)
+    env_backend = args.env_backend or env_cfg.get("backend", "auto")
+    task_format = args.task_format or env_cfg.get("task_format", "auto")
+    python_executable = args.python_executable or env_cfg.get("python_executable")
+    reuse_task_venv = args.reuse_task_venv
+    if reuse_task_venv is None:
+        reuse_task_venv = env_cfg.get("reuse_task_embedded_venv", True)
 
-    # Create conda manager
-    conda_manager = CondaEnvManager(
-        conda_path=conda_path,
-        envs_dir=envs_dir,
-        python_version=python_version,
-    )
+    # Create environment manager
+    if env_backend == "conda":
+        env_manager = CondaEnvManager(
+            conda_path=conda_path,
+            envs_dir=envs_dir,
+            python_version=python_version,
+        )
+    elif env_backend in ("venv", "auto"):
+        env_manager = VenvEnvManager(
+            envs_dir=envs_dir,
+            python_executable=python_executable,
+            python_version=python_version,
+        )
+    else:
+        raise ValueError(f"Unsupported env backend: {env_backend}")
 
     # Create LLM client (unless --no-llm)
     if args.no_llm:
@@ -62,7 +78,7 @@ def run_env_setup(args):
     agent = EnvSetupAgent(
         client=client,
         model_name=model_name,
-        conda_manager=conda_manager,
+        conda_manager=env_manager,
         config=config,
         temperature=cc_cfg.get("llm_temperature", 0.0),
     )
@@ -78,6 +94,8 @@ def run_env_setup(args):
         tasks_dir=tasks_dir,
         force_rebuild=force_rebuild,
         task_filter=task_filter,
+        task_format=task_format,
+        reuse_task_embedded_venv=reuse_task_venv,
     )
 
     # Optionally write output YAML
@@ -86,12 +104,17 @@ def run_env_setup(args):
         for name, python_path in results.items():
             if python_path:
                 task_dir = os.path.join(tasks_dir, name)
-                tasks_list.append({
+                resolved_format = detect_task_format(task_dir, task_format)
+                item = {
                     "name": name,
                     "python_path": _to_repo_relative(python_path),
                     "task_dir": _to_repo_relative(task_dir),
                     "task_description_path": _to_repo_relative(os.path.join(task_dir, "README.md")),
-                })
+                    "task_format": resolved_format,
+                }
+                if resolved_format == "autoskill":
+                    item["evaluation_mode"] = "autoskill_judge"
+                tasks_list.append(item)
         output = {"tasks": tasks_list}
         output_path = Path(args.output_yaml)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,7 +141,7 @@ def main():
     # --- env-setup subcommand ---
     env_parser = subparsers.add_parser(
         "env-setup",
-        help="Set up conda environments for tasks in data/tasks/"
+        help="Set up task environments for tasks in data/tasks/"
     )
     env_parser.add_argument(
         "--tasks-dir", default="data/tasks",
@@ -126,7 +149,7 @@ def main():
     )
     env_parser.add_argument(
         "--envs-dir", default=None,
-        help="Directory to store conda environments (default: from config or ./test_conda_envs)"
+        help="Directory to store task environments (default: from config or ./test_envs)"
     )
     env_parser.add_argument(
         "--task-filter", default=None,
@@ -139,6 +162,22 @@ def main():
     env_parser.add_argument(
         "--conda-path", default=None,
         help="Path to conda executable (default: auto-detect)"
+    )
+    env_parser.add_argument(
+        "--env-backend", choices=["auto", "conda", "venv"], default=None,
+        help="Environment backend to use (default: config or auto)"
+    )
+    env_parser.add_argument(
+        "--task-format", choices=["auto", "legacy", "autoskill"], default=None,
+        help="Task format to emit in generated YAML (default: config or auto)"
+    )
+    env_parser.add_argument(
+        "--python-executable", default=None,
+        help="Base Python executable for venv creation (default: current Python)"
+    )
+    env_parser.add_argument(
+        "--reuse-task-venv", action=argparse.BooleanOptionalAction, default=None,
+        help="Reuse AutoSkill embedded venvs when available"
     )
     env_parser.add_argument(
         "--python-version", default=None,

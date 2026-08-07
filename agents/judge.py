@@ -81,10 +81,11 @@ ROOT CAUSES:
 2. ALWAYS verify implementation fidelity BEFORE blaming Planner.
 3. For shape errors: Check if error occurs at method CALL site (Coder) vs method SIGNATURE (Architect).
 4. If the SAME error has been repeating for multiple iterations, suggest a DIFFERENT approach (e.g., escalate from Coder to Planner for algorithm change).
-5. If code references external files that don't exist (.tif, .yaml, .h5, .csv), tell Coder to load data ONLY from `data/` directory (e.g., `data/raw_data.npz`) and `data/meta_data.json`.
-6. If __init__ is empty or unimplemented, assign to Coder with fix_target="__init__".
-7. **PATTERN-WIDE FIXES**: When a runtime error is caused by a specific API usage pattern (e.g., wrong argument type, unsupported parameter combination), SEARCH THE ENTIRE CODE for ALL occurrences of that same pattern across ALL functions. List EVERY affected function in fix_target, not just the one that crashed first. The crash site is only the first occurrence — the same bug likely exists elsewhere in the code.
-8. **JSON FORMAT**: Your output MUST be valid JSON. Do NOT include unescaped newlines, tabs, or special characters inside JSON string values. Use \\n for newlines within strings. Keep string values concise and on a single logical line where possible.
+5. If code references external files that do not exist (.tif, .yaml, .h5, .csv), tell Coder to load data ONLY from the DATA LAYOUT / RUNTIME CONTRACT. For legacy tasks this is usually `data/`; for AutoSkill tasks this is `visible_data/`. Never suggest reading private AutoSkill paths such as `evaluation/`, `evaluation/data/`, `std_code/`, or ground truth files.
+6. For AutoSkill judge evaluation, `judge_result.json` is authoritative. Do NOT suggest modifying or regenerating `eval_script.py`; AutoSkill tasks do not use it. Schema/path/key/dtype/shape failures are Coder issues, while systematic metric failures after a faithful implementation may be Planner issues.
+7. If __init__ is empty or unimplemented, assign to Coder with fix_target="__init__".
+8. **PATTERN-WIDE FIXES**: When a runtime error is caused by a specific API usage pattern (e.g., wrong argument type, unsupported parameter combination), SEARCH THE ENTIRE CODE for ALL occurrences of that same pattern across ALL functions. List EVERY affected function in fix_target, not just the one that crashed first. The crash site is only the first occurrence — the same bug likely exists elsewhere in the code.
+9. **JSON FORMAT**: Your output MUST be valid JSON. Do NOT include unescaped newlines, tabs, or special characters inside JSON string values. Use \\n for newlines within strings. Keep string values concise and on a single logical line where possible.
 """
 
     def _build_user_prompt(self, context: dict) -> str:
@@ -99,6 +100,15 @@ ROOT CAUSES:
 
 ### EVALUATION THRESHOLDS
 {context.get('eval_thresholds', 'N/A')}
+
+### EVALUATION MODE
+{context.get('evaluation_mode', 'eval_script')}
+
+### OUTPUT CONTRACT
+{context.get('output_contract', 'N/A')}
+
+### RAW EVALUATION RESULT
+{context.get('raw_evaluation_result', 'N/A')}
 
 ### PLANNER'S PLAN
 {context.get('plan', 'N/A')}
@@ -149,3 +159,6 @@ Diagnose the failure using the 4-step protocol.
         if not self._response_is_valid(response_text):
             return stripped + ("\n{" if stripped else "{")
         return super()._build_response_recovery_prefill(response_text, user_prompt)
+
+    def _build_initial_prefill(self, user_prompt: str):
+        return "{"

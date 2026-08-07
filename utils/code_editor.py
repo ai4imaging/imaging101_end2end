@@ -3,6 +3,62 @@ import textwrap
 
 class CodeEditor:
     @staticmethod
+    def _looks_like_function_definition(code: str) -> bool:
+        return any(
+            line.lstrip().startswith(("def ", "async def "))
+            for line in (code or "").splitlines()
+        )
+
+    @staticmethod
+    def _find_function_header_end(lines, start_index: int) -> int:
+        paren_balance = 0
+        for idx in range(start_index, len(lines)):
+            line = lines[idx].split("#", 1)[0]
+            paren_balance += line.count("(") - line.count(")")
+            if ":" in line and paren_balance <= 0:
+                return idx + 1
+        return start_index + 1
+
+    @staticmethod
+    def _normalize_body_only_code(code: str) -> str:
+        raw_lines = (code or "").expandtabs(4).splitlines()
+        while raw_lines and not raw_lines[0].strip():
+            raw_lines.pop(0)
+        while raw_lines and not raw_lines[-1].strip():
+            raw_lines.pop()
+
+        raw = "\n".join(raw_lines)
+        candidates = []
+
+        def add_candidate(text: str):
+            text = text.strip()
+            if text and text not in candidates:
+                candidates.append(text)
+
+        add_candidate(textwrap.dedent(raw))
+        positive_indents = [
+            len(line) - len(line.lstrip(" "))
+            for line in raw_lines
+            if line.strip() and line.startswith(" ")
+        ]
+        if positive_indents:
+            trim = min(positive_indents)
+            adjusted = [
+                line[trim:] if line.startswith(" " * trim) else line
+                for line in raw_lines
+            ]
+            add_candidate(textwrap.dedent("\n".join(adjusted)))
+
+        for candidate in candidates:
+            try:
+                ast.parse("def _generated():\n" + textwrap.indent(candidate, "    "))
+                return candidate
+            except SyntaxError:
+                continue
+
+        return candidates[0] if candidates else "pass"
+
+    @staticmethod
     def replace_function(source_code: str, func_name: str, new_code: str) -> str:
         """
         在 source_code 中找到名为 func_name 的函数，并将其替换为 new_code。
@@ -59,7 +115,30 @@ class CodeEditor:
             # 处理新代码的缩进
             # Pre-process: expand tabs to avoid mixed indentation issues
             new_code = new_code.expandtabs(4)
-            
+
+            if not CodeEditor._looks_like_function_definition(new_code):
+                body_code = CodeEditor._normalize_body_only_code(new_code)
+                try:
+                    ast.parse("def _generated():\n" + textwrap.indent(body_code, "    "))
+                except SyntaxError as e:
+                    raise ValueError(f"Generated function body has SyntaxError: {e.msg}")
+
+                header_end_index = CodeEditor._find_function_header_end(lines, start_index)
+                header = "".join(lines[start_index:header_end_index])
+                indented_body = textwrap.indent(body_code, original_indent + "    ")
+                result = (
+                    "".join(lines[:start_index])
+                    + header
+                    + indented_body
+                    + "\n"
+                    + "".join(lines[end_index:])
+                )
+                try:
+                    ast.parse(result)
+                except SyntaxError as e:
+                    raise ValueError(f"Merged code resulted in SyntaxError at line {e.lineno}: {e.msg}")
+                return result
+
             # Validate new_code syntax strictly before insertion
             try:
                 # We wrap in a dummy class if it's indented, but usually it's a def.

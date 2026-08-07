@@ -2,7 +2,8 @@
 run_task.py — Main pipeline entry point.
 
 Runs one or more tasks from a YAML task list.
-Supports structured tasks under data/tasks/ with sandbox construction.
+Supports legacy structured tasks and AutoSkill-standard task folders with
+sandbox construction.
 
 Usage:
     python -m run_task --task-config config/tasks/generated_tasks.yaml --model example/default-model
@@ -29,6 +30,7 @@ from utils.task_description_utils import (
     resolve_reference_code_path,
 )
 from core.workflow import PipelineWorkflow
+from core.task_adapters import get_task_adapter, setup_legacy_task_sandbox
 from skills import create_skill_manager
 from utils.reporter import ExecutionReporter
 
@@ -258,114 +260,56 @@ def _extract_viz_context(task_dir: str, max_chars: int = 5000) -> dict:
 
 
 def setup_task_sandbox(task_dir: str, sandbox_dir: str) -> dict:
-    """Build sandbox from a structured task directory.
+    """Backward-compatible wrapper for legacy structured tasks."""
+    return setup_legacy_task_sandbox(task_dir, sandbox_dir)
 
-    Creates sandbox_dir/data/ that mirrors task_dir/data/ (excluding GT files),
-    plus gt_keys.json (key metadata). GT files are placed at sandbox root
-    to prevent solver from accessing them (solver can only read data/).
 
-    Returns loaded meta_data dict (or empty dict if not found).
+def _augment_task_description_with_runtime_layout(task_description: str, runtime, sandbox_dir: str) -> str:
+    """Append sandbox layout only for legacy tasks.
+
+    AutoSkill tasks pass their runtime contract separately through `data_layout`,
+    so appending it here would duplicate the same instructions in Planner prompts.
     """
-    import numpy as np
+    if runtime and getattr(runtime, "task_format", "legacy") == "autoskill":
+        return task_description
 
-    task_dir = os.path.abspath(task_dir)
-    sandbox_dir = os.path.abspath(sandbox_dir)
-    data_dst = os.path.join(sandbox_dir, "data")
-    os.makedirs(data_dst, exist_ok=True)
-
-    data_src = os.path.join(task_dir, "data")
-    meta_data = {}
-    data_info = {}
-
-    # GT file names that must NOT be in data/ (solver isolation)
-    GT_FILENAMES = {"ground_truth.npz", "baseline_reference.npz", "ground_truth.npy"}
-
-    # --- 1. Copy files from task data/ to sandbox data/ ---
-    #     GT files go to sandbox ROOT instead of data/
-    if os.path.isdir(data_src):
-        for item in sorted(os.listdir(data_src)):
-            src = os.path.join(data_src, item)
-            if item in GT_FILENAMES:
-                # GT files → sandbox root (not data/)
-                dst = os.path.join(sandbox_dir, item)
-                if not os.path.exists(dst):
-                    shutil.copy2(src, dst)
-                    print(f"  Copied {item} -> sandbox root (solver-isolated)")
-            elif os.path.isdir(src):
-                dst = os.path.join(data_dst, item)
-                if not os.path.exists(dst):
-                    shutil.copytree(src, dst)
-                    print(f"  Copied dir {item}/ -> data/{item}/")
+    data_dir = os.path.join(sandbox_dir, "data")
+    layout_lines = []
+    data_info_path = os.path.join(data_dir, "data_info.json")
+    if os.path.exists(data_info_path):
+        with open(data_info_path, "r", encoding="utf-8") as f:
+            data_info = json.load(f)
+        for fname, info in data_info.items():
+            if fname == "gt_output.npy":
+                continue
+            if isinstance(info, dict) and "shape" in info:
+                layout_lines.append(f"  - data/{fname} shape={info['shape']} dtype={info['dtype']}")
             else:
-                dst = os.path.join(data_dst, item)
-                if not os.path.exists(dst):
-                    shutil.copy2(src, dst)
-                    print(f"  Copied {item} -> data/{item}")
+                for key, kinfo in info.items():
+                    layout_lines.append(
+                        f"  - data/{fname} key='{key}' shape={kinfo['shape']} dtype={kinfo['dtype']}"
+                    )
+    elif os.path.isdir(data_dir):
+        for fname in sorted(os.listdir(data_dir)):
+            fpath = os.path.join(data_dir, fname)
+            if os.path.isfile(fpath) and fname not in (
+                "gt_output.npy", "gt_key.txt", "gt_keys.json", "data_info.json",
+                "ground_truth.npz", "baseline_reference.npz", "ground_truth.npy",
+            ):
+                layout_lines.append(f"  - data/{fname}")
+    if os.path.exists(os.path.join(data_dir, "meta_data.json")):
+        layout_lines.append("  - data/meta_data.json (physical parameters)")
+    if not layout_lines:
+        return task_description
 
-    # --- 1b. Remove any leftover GT files from data/ (from previous runs) ---
-    for gt_name in GT_FILENAMES:
-        gt_in_data = os.path.join(data_dst, gt_name)
-        if os.path.exists(gt_in_data):
-            os.remove(gt_in_data)
-            print(f"  Removed leftover {gt_name} from data/ (solver isolation)")
-    # Also remove legacy gt_output.npy from data/
-    legacy_gt = os.path.join(data_dst, "gt_output.npy")
-    if os.path.exists(legacy_gt):
-        os.remove(legacy_gt)
-        print(f"  Removed leftover gt_output.npy from data/ (solver isolation)")
-
-    # --- 2. Generate gt_keys.json from ground_truth/baseline (in sandbox root) ---
-    gt_keys_path = os.path.join(data_dst, "gt_keys.json")
-    if not os.path.exists(gt_keys_path):
-        for npz_name in ["ground_truth.npz", "baseline_reference.npz"]:
-            npz_path = os.path.join(sandbox_dir, npz_name)
-            if os.path.exists(npz_path):
-                npz = np.load(npz_path)
-                keys = list(npz.keys())
-                if keys:
-                    gt_keys_info = {
-                        "source": npz_name,
-                        "keys": {k: {"shape": list(npz[k].shape), "dtype": str(npz[k].dtype)} for k in keys}
-                    }
-                    with open(gt_keys_path, "w", encoding="utf-8") as f:
-                        json.dump(gt_keys_info, f, indent=2)
-                    print(f"  Generated gt_keys.json ({len(keys)} keys: {keys})")
-                break
-
-    # --- 2b. Copy evaluation/metrics.json to sandbox data/metrics.json ---
-    metrics_src = os.path.join(task_dir, "evaluation", "metrics.json")
-    metrics_dst = os.path.join(data_dst, "metrics.json")
-    if os.path.isfile(metrics_src) and not os.path.exists(metrics_dst):
-        shutil.copy2(metrics_src, metrics_dst)
-        print(f"  Copied evaluation/metrics.json -> data/metrics.json")
-
-    # --- 3. Load meta_data.json ---
-    meta_path = os.path.join(data_dst, "meta_data.json")
-    if os.path.exists(meta_path):
-        with open(meta_path, "r", encoding="utf-8") as f:
-            meta_data = json.load(f)
-
-    # --- 4. Generate data_info.json: npz keys/shapes/dtypes ---
-    for fname in sorted(os.listdir(data_dst)):
-        fpath = os.path.join(data_dst, fname)
-        if fname.endswith(".npz") and os.path.isfile(fpath):
-            try:
-                npz = np.load(fpath)
-                file_info = {}
-                for k in npz.keys():
-                    arr = npz[k]
-                    file_info[k] = {"shape": list(arr.shape), "dtype": str(arr.dtype)}
-                data_info[fname] = file_info
-            except Exception:
-                pass
-
-    if data_info:
-        info_path = os.path.join(data_dst, "data_info.json")
-        with open(info_path, "w", encoding="utf-8") as f:
-            json.dump(data_info, f, indent=2)
-        print(f"  Generated data/data_info.json")
-
-    return meta_data
+    layout_section = (
+        "\n\n### SANDBOX DATA LAYOUT (CRITICAL - use ONLY these paths)\n"
+        "Available files in the working directory:\n"
+        + "\n".join(layout_lines)
+        + "\nDo NOT use any other input paths - only the files listed above exist."
+        "\nFor .npz files: use `data = np.load('data/<file>.npz'); arr = data['<key>']` to load."
+    )
+    return task_description + layout_section
 
 
 def run_single_task(
@@ -386,7 +330,7 @@ def run_single_task(
         sandbox_root = paths_cfg.get("sandbox_root", "./test_sandbox")
         # Include model_name in sandbox path so different models get isolated sandboxes
         # This prevents concurrent runs of different models from clobbering each other's
-        # solver.py, output.npz, eval_script.py, etc.
+        # generated code, outputs, evaluator artifacts, etc.
         safe_model_name = model_name.replace("/", "_").replace("\\", "_")
         sandbox_dir = os.path.join(sandbox_root, safe_model_name, f"{task_name}")
     sandbox_dir = os.path.abspath(sandbox_dir)
@@ -400,12 +344,19 @@ def run_single_task(
     try:
         # --- Phase 1: Setup sandbox from task directory ---
         meta_data = {}
+        runtime = None
         task_dir = task_info.get("task_dir")
         if task_dir:
             task_dir = os.path.abspath(task_dir)
             print(f"  Task Dir     : {task_dir}")
-            meta_data = setup_task_sandbox(task_dir, sandbox_dir)
+            adapter = get_task_adapter(task_info)
+            runtime = adapter.setup_sandbox(sandbox_dir)
+            meta_data = runtime.meta_data or {}
+            print(f"  Task Format  : {runtime.task_format}")
+            print(f"  Entrypoint   : {runtime.solution_relpath}")
         else:
+            from core.task_adapters import TaskRuntime
+            runtime = TaskRuntime(task_format="legacy", sandbox_dir=sandbox_dir, solution_relpath="solver.py")
             # Legacy path: sandbox already configured externally
             reference_code_path = None
             try:
@@ -444,48 +395,14 @@ def run_single_task(
                 eval_thresholds["eval_boundaries"] = eval_boundaries
                 print(f"  Eval boundaries: {eval_boundaries}")
 
-        # Append sandbox data layout to task description so all agents know actual paths
-        data_dir = os.path.join(sandbox_dir, "data")
-        layout_lines = []
-        # List .npz files with key/shape/dtype info
-        data_info_path = os.path.join(data_dir, "data_info.json")
-        if os.path.exists(data_info_path):
-            with open(data_info_path, "r", encoding="utf-8") as f:
-                data_info = json.load(f)
-            for fname, info in data_info.items():
-                if fname == "gt_output.npy":
-                    continue  # Don't expose GT to solver agents
-                if isinstance(info, dict) and "shape" in info:
-                    layout_lines.append(f"  - data/{fname} shape={info['shape']} dtype={info['dtype']}")
-                else:
-                    for key, kinfo in info.items():
-                        layout_lines.append(
-                            f"  - data/{fname} key='{key}' shape={kinfo['shape']} dtype={kinfo['dtype']}"
-                        )
-        elif os.path.isdir(data_dir):
-            # Fallback: scan data directory
-            for fname in sorted(os.listdir(data_dir)):
-                fpath = os.path.join(data_dir, fname)
-                if os.path.isfile(fpath) and fname not in (
-                    "gt_output.npy", "gt_key.txt", "gt_keys.json", "data_info.json",
-                    "ground_truth.npz", "baseline_reference.npz", "ground_truth.npy",
-                ):
-                    layout_lines.append(f"  - data/{fname}")
-        if os.path.exists(os.path.join(data_dir, "meta_data.json")):
-            layout_lines.append("  - data/meta_data.json (physical parameters)")
-        if layout_lines:
-            layout_section = (
-                "\n\n### SANDBOX DATA LAYOUT (CRITICAL - use ONLY these paths)\n"
-                "Available files in the working directory:\n"
-                + "\n".join(layout_lines)
-                + "\nDo NOT use any other input paths — only the files listed above exist."
-                "\nFor .npz files: use `data = np.load('data/<file>.npz'); arr = data['<key>']` to load."
-            )
-            task_description += layout_section
+        # Legacy tasks need data paths appended; AutoSkill uses workflow data_layout.
+        task_description = _augment_task_description_with_runtime_layout(task_description, runtime, sandbox_dir)
 
         # --- Phase 3: Generate eval_script.py and visualize_output.py if missing ---
         eval_script_path = os.path.join(sandbox_dir, "eval_script.py")
-        if not os.path.exists(eval_script_path):
+        if runtime and runtime.skip_eval_generation:
+            print("  Native evaluator available; skipping eval_script.py generation.")
+        elif not os.path.exists(eval_script_path):
             from agents.sandbox_agents import EvalGenAgent, VizGenAgent, get_installed_libraries
             from utils.text_utils import extract_python
 
@@ -597,6 +514,11 @@ def run_single_task(
             skill_manager=skill_manager,
             eval_thresholds=eval_thresholds,
             task_dir=task_dir,
+            solution_relpath=runtime.solution_relpath if runtime else "solver.py",
+            evaluator=runtime.evaluator if runtime else None,
+            output_contract=runtime.output_contract if runtime else None,
+            task_format=runtime.task_format if runtime else "legacy",
+            data_layout_override=runtime.data_layout if runtime else None,
         )
 
         success = workflow.run()

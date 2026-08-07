@@ -1,38 +1,43 @@
 # Agent Pipeline
 
-Agent Pipeline is a multi-agent coding workflow for inverse problems. Given a task folder with a problem description, inputs, and evaluation metadata, it plans a solver, writes code, runs it in a sandbox, and iterates until it passes or exhausts retries.
+Agent Pipeline is a multi-agent coding workflow for scientific inverse problems. Given a task folder with a problem description, public inputs, and evaluation metadata, it plans a solver, writes code, runs it in a sandbox, evaluates the result, and iterates until the task passes or retry limits are reached.
+
+The repository supports both the original structured task format and AutoSkill-standard task folders. Users can keep existing legacy tasks unchanged while adding AutoSkill tasks through the same environment setup and runtime entry points.
 
 ## Public Repo Notes
 
 - `config/llm.yaml` is a template only. Replace the example endpoint and `YOUR_API_KEY` locally.
 - `config/tasks/example_tasks.yaml` is a non-runnable sample manifest for documentation.
-- `config/tasks/generated_tasks.yaml` is the local manifest produced by environment setup. It is intentionally ignored by git.
+- `config/tasks/generated_tasks.yaml` is generated locally by environment setup and is intentionally ignored by git.
 - `data/tasks/` is kept as an empty placeholder in the public repo. Put your own task folders there locally.
-- The `skills/` system is still experimental and immature. It is kept in the codebase, but it is **not used for evaluation or benchmarking** in the public workflow.
+- The `skills/` system is experimental and disabled by default in the public workflow.
+- Do not commit real API keys, local manifests, virtual environments, sandbox outputs, benchmark logs, or generated reports.
 
 ## Repo Layout
 
 ```text
 agent_pipeline/
   agents/                  # Planner / Architect / Coder / Judge agents
-  code_cleaner/            # Task environment setup utilities
+  code_cleaner/            # Task environment setup utilities and CLI
   config/
     default.yaml           # Pipeline defaults and relative paths
     llm.yaml               # Public-safe LLM config template
     tasks/
       example_tasks.yaml   # Checked-in example manifest
-  core/                    # Workflow loop and sandbox execution
+  core/                    # Workflow loop, task adapters, and evaluators
   data/
     tasks/                 # Empty placeholder; populate locally
-  tests/                   # Utility scripts and local test helpers
-  create_env.sh            # Generate per-task envs and manifest
-  run.sh                   # Run the main pipeline
+  tests/                   # Unit tests and local helpers
+  create_env.sh/.ps1       # Generate per-task envs and manifest
+  run.sh/.ps1              # Run the main pipeline
   run_task.py              # Python entry point
 ```
 
-## Task Folder Contract
+## Task Format Compatibility
 
-Place each task under `data/tasks/<task_name>/` with at least:
+### Legacy tasks
+
+Legacy tasks are the original repository format. Put each task under `data/tasks/<task_name>/` with at least:
 
 ```text
 data/tasks/<task_name>/
@@ -42,17 +47,68 @@ data/tasks/<task_name>/
   evaluation/
 ```
 
-Typical tasks also include `evaluation/metrics.json`, optional notebooks, and optional reference code that is not exposed to the solving agents.
+Typical legacy tasks also include `evaluation/metrics.json`, optional notebooks, and optional reference files that are kept out of the solver-visible sandbox. The pipeline copies public task data into `sandbox/data/`, generates `eval_script.py` when needed, runs `solver.py`, and evaluates `output.npz` or `output.npy`.
+
+### AutoSkill tasks
+
+AutoSkill-standard tasks are detected automatically when a task folder contains all of these files:
+
+```text
+<task_name>/
+  task_manifest.json
+  output_schema.json
+  visible_data/cases.json
+  evaluation/judge.py
+```
+
+For AutoSkill tasks, the pipeline reuses the task's native judge instead of generating `eval_script.py`. The sandbox exposes only the public bundle, writes the generated solution to `work/main.py`, reads public case data from `visible_data/`, and saves one submission per case as `outputs/{case_id}.npz` unless `output_schema.json` specifies another path template.
+
+### Detection and overrides
+
+`task_format: auto` is the default. It selects `autoskill` when the AutoSkill marker files are present; otherwise it falls back to `legacy`.
+
+You can force a format from the CLI or generated YAML:
+
+```bash
+python -m code_cleaner env-setup \
+  --tasks-dir data/tasks \
+  --task-format legacy \
+  --output-yaml config/tasks/generated_tasks.yaml
+```
+
+```yaml
+tasks:
+  - name: example_inverse_problem
+    python_path: ./test_envs/task_example_inverse_problem/<python-binary>
+    task_description_path: ./data/tasks/example_inverse_problem/README.md
+    task_dir: ./data/tasks/example_inverse_problem
+    task_format: legacy
+```
+
+AutoSkill manifests include an extra `evaluation_mode` hint:
+
+```yaml
+tasks:
+  - name: autoskill_example
+    python_path: ./test_envs/task_autoskill_example/<python-binary>
+    task_description_path: ./data/tasks/autoskill_example/README.md
+    task_dir: ./data/tasks/autoskill_example
+    task_format: autoskill
+    evaluation_mode: autoskill_judge
+```
 
 ## Quick Start
 
 ### 1. Install the base environment
 
 ```bash
-conda create -n agent python=3.10 -y
-conda activate agent
+python -m venv .venv
+.venv\Scripts\activate        # Windows PowerShell/CMD
+# source .venv/bin/activate   # Linux/macOS
 pip install openai pyyaml numpy
 ```
+
+Conda is still supported if you prefer it. Task environments generated by `code_cleaner env-setup` can use `auto`, `venv`, or `conda` backends.
 
 ### 2. Fill in `config/llm.yaml`
 
@@ -64,24 +120,47 @@ models:
     api_key: "YOUR_API_KEY"
 ```
 
-All checked-in YAML files are examples or templates. Do not commit your real credentials.
+You can also store credentials in environment variables and reference them in your local config. Do not commit real credentials.
 
-### 3. Add your tasks locally
+### 3. Add tasks locally
 
-Create one folder per task under `data/tasks/`.
+Create one folder per task under `data/tasks/`, or point `--tasks-dir` at another local task directory.
 
 ### 4. Generate environments and the runnable task manifest
 
 ```bash
-./create_env.sh
+./create_env.sh                 # Linux/macOS or Git Bash
+.\create_env.ps1                # Windows PowerShell
 ```
 
-This reads tasks from `data/tasks/`, creates per-task environments in `test_conda_envs/`, and writes `config/tasks/generated_tasks.yaml`.
+This reads tasks from `data/tasks/`, creates or reuses per-task environments, and writes `config/tasks/generated_tasks.yaml`.
+
+To force a backend:
+
+```bash
+python -m code_cleaner env-setup \
+  --tasks-dir data/tasks \
+  --env-backend venv \
+  --output-yaml config/tasks/generated_tasks.yaml
+```
+
+To use an external AutoSkill task directory:
+
+```bash
+python -m code_cleaner env-setup \
+  --tasks-dir <path-to-autoskill-tasks> \
+  --env-backend auto \
+  --task-format auto \
+  --output-yaml config/tasks/autoskill_tasks.yaml
+```
+
+AutoSkill tasks may ship `envs/env_manifest.json`. By default, the setup step reuses the embedded task venv when a valid Python executable is available for the current platform. Disable that behavior with `--no-reuse-task-venv`.
 
 ### 5. Run the pipeline
 
 ```bash
-./run.sh
+./run.sh                        # Linux/macOS or Git Bash
+.\run.ps1                       # Windows PowerShell
 ```
 
 To run a subset of tasks:
@@ -90,7 +169,7 @@ To run a subset of tasks:
 TASK_FILTER=example_inverse_problem ./run.sh
 ```
 
-Direct Python entrypoint:
+Direct Python entry point:
 
 ```bash
 python -m run_task \
@@ -99,30 +178,191 @@ python -m run_task \
   --model example/default-model
 ```
 
+## User Interfaces
+
+### Environment setup CLI
+
+```bash
+python -m code_cleaner env-setup \
+  --tasks-dir data/tasks \
+  --envs-dir ./test_envs \
+  --env-backend auto \
+  --task-format auto \
+  --python-version 3.10 \
+  --output-yaml config/tasks/generated_tasks.yaml
+```
+
+Common options:
+
+| Option | Values | Description |
+| --- | --- | --- |
+| `--tasks-dir` | path | Directory containing task folders. |
+| `--envs-dir` | path | Directory for managed task environments. |
+| `--env-backend` | `auto`, `venv`, `conda` | Environment backend. `auto` currently uses managed venvs unless an AutoSkill embedded venv is reused. |
+| `--task-format` | `auto`, `legacy`, `autoskill` | Task format emitted into the generated YAML. |
+| `--reuse-task-venv` / `--no-reuse-task-venv` | flag | Reuse AutoSkill embedded venvs when available. |
+| `--task-filter` | comma list | Configure only selected task names. |
+| `--no-llm` | flag | Install requirements without LLM-assisted diagnosis. |
+
+### Runtime CLI
+
+```bash
+python -m run_task \
+  --task-config config/tasks/generated_tasks.yaml \
+  --llm-config config/llm.yaml \
+  --model example/default-model \
+  --task-filter task_a,task_b
+```
+
+Runtime behavior is driven by each task item in the YAML manifest. Legacy tasks run `solver.py` and generated evaluation scripts. AutoSkill tasks run `work/main.py`, delegate evaluation to `evaluation/judge.py`, and store the raw judge output in `judge_result.json`.
+
+### Shell wrappers
+
+The wrappers read environment variables so you can reuse the same commands in local scripts or CI:
+
+```bash
+TASKS_DIR=data/tasks \
+ENV_BACKEND=venv \
+TASK_FORMAT=auto \
+OUTPUT_YAML=config/tasks/generated_tasks.yaml \
+./create_env.sh
+
+TASK_CONFIG=config/tasks/generated_tasks.yaml \
+MODEL_NAME=example/default-model \
+TASK_FILTER=example_inverse_problem \
+./run.sh
+```
+
+PowerShell uses the same variable names:
+
+```powershell
+$env:TASKS_DIR = "data/tasks"
+$env:ENV_BACKEND = "venv"
+$env:TASK_FORMAT = "auto"
+$env:OUTPUT_YAML = "config/tasks/generated_tasks.yaml"
+.\create_env.ps1
+
+$env:TASK_CONFIG = "config/tasks/generated_tasks.yaml"
+$env:MODEL_NAME = "example/default-model"
+$env:TASK_FILTER = "example_inverse_problem"
+.\run.ps1
+```
+
+## AutoSkill Output Contract Example
+
+A generated AutoSkill solution should follow this shape in `work/main.py`:
+
+```python
+from pathlib import Path
+import json
+import numpy as np
+
+visible_root = Path("visible_data")
+outputs_dir = Path("outputs")
+outputs_dir.mkdir(exist_ok=True)
+
+cases = json.loads((visible_root / "cases.json").read_text(encoding="utf-8"))["cases"]
+
+for case in cases:
+    case_id = str(case["id"])
+    input_dir = visible_root / case["input_dir"]
+    params_path = visible_root / case["params"]
+    params = json.loads(params_path.read_text(encoding="utf-8"))
+    raw = np.load(input_dir / "raw_data.npz")
+
+    # Replace this placeholder with the actual inverse-problem solver.
+    prediction = np.zeros(params["output_shape"], dtype=np.float32)
+
+    np.savez(outputs_dir / f"{case_id}.npz", prediction=prediction)
+```
+
+Important rules for AutoSkill tasks:
+
+- Read only `README.md`, `requirements.txt`, `output_schema.json`, and `visible_data/` from the sandbox.
+- Do not read `evaluation/`, `evaluation/data/`, `std_code/`, or hidden ground truth files from generated solver code.
+- Use `cases[].id` as the case identifier. Do not assume there is a `cases[].case_id` field.
+- Save exactly the keys, shapes, dtypes, and paths required by `output_schema.json`.
+
+## Advanced Python API
+
+Most users should use the CLI, but the compatibility layer is also available from Python.
+
+Detect a task format:
+
+```python
+from core.task_adapters import detect_task_format
+
+fmt = detect_task_format("data/tasks/example_inverse_problem")
+print(fmt)  # "legacy" or "autoskill"
+```
+
+Create a sandbox runtime contract:
+
+```python
+from core.task_adapters import get_task_adapter
+
+task_info = {
+    "name": "example_inverse_problem",
+    "task_dir": "data/tasks/example_inverse_problem",
+    "task_format": "auto",
+}
+adapter = get_task_adapter(task_info)
+runtime = adapter.setup_sandbox("data/end_sandbox/example_inverse_problem")
+
+print(runtime.task_format)
+print(runtime.solution_relpath)
+print(runtime.data_layout)
+```
+
+Use the venv environment manager directly:
+
+```python
+from code_cleaner.environment import VenvEnvManager
+
+manager = VenvEnvManager(envs_dir="./test_envs")
+python_path = manager.create_env("task_example")
+manager.pip_install(python_path, ["numpy", "scipy"])
+```
+
+Evaluate an AutoSkill sandbox manually:
+
+```python
+from core.evaluators import AutoSkillJudgeEvaluator
+
+evaluator = AutoSkillJudgeEvaluator("data/tasks/autoskill_example")
+result = evaluator.evaluate(
+    python_path="./test_envs/task_autoskill_example/bin/python",
+    sandbox_dir="./data/end_sandbox/example/autoskill_example",
+)
+print(result.passed)
+print(result.metrics)
+```
+
 ## What Each Step Produces
 
 ### Prepare tasks
 
-- Input location: `data/tasks/<task_name>/`
-- You provide: task description, data, evaluation metadata, and task dependencies
+- Input location: `data/tasks/<task_name>/` or another directory passed to `--tasks-dir`
+- You provide: task description, public data, evaluation metadata, and task dependencies
 
 ### Environment setup
 
-- Command: `./create_env.sh`
+- Command: `./create_env.sh`, `.\create_env.ps1`, or `python -m code_cleaner env-setup ...`
 - Outputs:
-  - `test_conda_envs/task_<task_name>/...`
-  - `config/tasks/generated_tasks.yaml`
+  - `test_envs/task_<task_name>/...` for managed venvs
+  - an existing embedded task venv path for AutoSkill tasks when reuse is enabled and available
+  - `config/tasks/generated_tasks.yaml` or another path passed to `--output-yaml`
 
 ### Pipeline run
 
-- Command: `./run.sh`
+- Command: `./run.sh`, `.\run.ps1`, or `python -m run_task ...`
 - Outputs:
   - Per-run snapshots under `data/end_sandbox/<model>/<task_name>_<timestamp>/`
-  - Task sandbox artifacts such as generated solver code, execution logs, evaluation outputs, and visualizations
+  - Generated solver code, execution logs, evaluation outputs, and optional visualizations
 
 ### Aggregate report
 
-- Produced during `run.sh`
+- Produced during `run.sh` and `run.ps1`
 - Output directory: `reports/`
 - Typical file: `reports/execution_report_<timestamp>.json`
 
@@ -141,25 +381,24 @@ data/end_sandbox/<model>/<task_name>_<timestamp>/
   iter_001_final_success.json
 ```
 
-The sandbox working directory also contains generated files such as `solver.py`, `output.npy` or `output.npz`, `eval_script.py`, and visualization artifacts.
+Legacy sandbox working directories contain generated files such as `solver.py`, `output.npy` or `output.npz`, `eval_script.py`, and visualization artifacts.
 
-## Example Task Manifest
+AutoSkill sandbox working directories contain:
 
-`config/tasks/example_tasks.yaml` is intentionally fake and documentation-only:
-
-```yaml
-tasks:
-  - name: example_inverse_problem
-    python_path: ./test_conda_envs/task_example_inverse_problem/<python-binary>
-    task_description_path: ./data/tasks/example_inverse_problem/README.md
-    task_dir: ./data/tasks/example_inverse_problem
+```text
+work/main.py
+visible_data/
+output_schema.json
+outputs/{case_id}.npz
+judge_result.json
 ```
-
-The real local manifest is `config/tasks/generated_tasks.yaml`, which is generated from your machine-specific environment paths and should not be committed.
 
 ## Configuration Notes
 
 - `config/default.yaml` contains only repo-relative defaults in the public repo.
+- `code_cleaner.env_setup.backend` controls environment setup: `auto`, `venv`, or `conda`.
+- `code_cleaner.env_setup.task_format` controls generated manifest format detection: `auto`, `legacy`, or `autoskill`.
+- `code_cleaner.env_setup.reuse_task_embedded_venv` defaults to `true` for AutoSkill tasks.
 - Per-task evaluation thresholds can override global defaults through each task's `evaluation/metrics.json`.
 - Skills remain disabled by default, and public evaluation should keep them disabled.
 
@@ -171,3 +410,4 @@ This public version is intentionally minimal:
 - no real API keys or private endpoints
 - no checked-in local run manifests
 - no checked-in benchmark logs or sandbox outputs
+- no checked-in local virtual environments

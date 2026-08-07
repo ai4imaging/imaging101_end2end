@@ -25,6 +25,20 @@ from agents.sandbox_agents import DataGenAgent, EvalGenAgent, get_installed_libr
 from utils.text_utils import extract_json, extract_python, highlight_target_in_code, format_failure_histories
 
 
+def _config_int_at_least(config: dict, key: str, default: int, minimum: int) -> int:
+    value = config.get(key, default)
+    if value is None:
+        value = default
+    return max(int(value), minimum)
+
+
+def _config_int(config: dict, key: str, default: int) -> int:
+    value = config.get(key, default)
+    if value is None:
+        value = default
+    return int(value)
+
+
 class WorkflowBase:
     """Base class for the agent pipeline workflow."""
 
@@ -63,16 +77,29 @@ class WorkflowBase:
         self.skill_manager = skill_manager
 
         agents_cfg = self.config.get("agents", {})
+        planner_cfg = agents_cfg.get("planner", {})
+        planner_max_tokens = _config_int(planner_cfg, "max_tokens", 32768)
+        planner_max_loops = _config_int(planner_cfg, "max_loops", 5)
         self.planner = PlannerAgent(client, model_name,
-                                    temperature=agents_cfg.get("planner", {}).get("temperature", 0.7))
+                                    temperature=planner_cfg.get("temperature", 0.7),
+                                    max_tokens=planner_max_tokens,
+                                    max_loops=planner_max_loops)
         self.critic = CriticAgent(client, model_name,
-                                  temperature=agents_cfg.get("critic", {}).get("temperature", 0.7))
+                                  temperature=agents_cfg.get("critic", {}).get("temperature", 0.7),
+                                  max_tokens=agents_cfg.get("critic", {}).get("max_tokens", 32768),
+                                  max_loops=agents_cfg.get("critic", {}).get("max_loops", 5))
         self.architect = ArchitectAgent(client, model_name,
-                                        temperature=agents_cfg.get("architect", {}).get("temperature", 0.7))
+                                        temperature=agents_cfg.get("architect", {}).get("temperature", 0.7),
+                                        max_tokens=agents_cfg.get("architect", {}).get("max_tokens", 32768),
+                                        max_loops=agents_cfg.get("architect", {}).get("max_loops", 5))
         self.coder = CoderAgent(client, model_name,
-                                temperature=agents_cfg.get("coder", {}).get("temperature", 0.7))
+                                temperature=agents_cfg.get("coder", {}).get("temperature", 0.7),
+                                max_tokens=agents_cfg.get("coder", {}).get("max_tokens", 32768),
+                                max_loops=agents_cfg.get("coder", {}).get("max_loops", 5))
         self.judge = JudgeAgent(client, model_name,
-                                temperature=agents_cfg.get("judge", {}).get("temperature", 0.7))
+                                temperature=agents_cfg.get("judge", {}).get("temperature", 0.7),
+                                max_tokens=agents_cfg.get("judge", {}).get("max_tokens", 32768),
+                                max_loops=agents_cfg.get("judge", {}).get("max_loops", 5))
         self.data_gen_agent = DataGenAgent(client, model_name)
         self.eval_gen_agent = EvalGenAgent(client, model_name)
 

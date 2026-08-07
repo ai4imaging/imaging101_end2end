@@ -29,16 +29,31 @@ from utils.code_editor import CodeEditor
 class CoderAgent(BaseAgent):
     def _strip_markdown(self, code: str) -> str:
         # Extract content inside ```python ... ``` or ``` ... ```
-        code_block_pattern = re.compile(r'```(?:python)?\n(.*?)\n```', re.DOTALL)
-        matches = code_block_pattern.findall(code)
+        code_block_pattern = re.compile(r'`{3,}(?:python)?[^\S\r\n]*\n(.*?)\n`{3,}', re.DOTALL | re.IGNORECASE)
+        matches = code_block_pattern.findall(code or "")
         if matches:
-            return max(matches, key=len).strip()
+            code = max(matches, key=len).strip()
 
-        # Fallback for simple stripping if no blocks found (legacy behavior)
-        code = re.sub(r'```python\n', '', code)
-        code = re.sub(r'```\n', '', code)
-        code = re.sub(r'\n```', '', code)
-        return code.strip()
+        code = (code or "").strip()
+        previous = None
+        while previous != code:
+            previous = code
+            # Kimi may echo our ```python prefill and then start another fenced block.
+            code = re.sub(r'^\s*`{3,}(?:python)?[^\S\r\n]*(?:\r?\n)?', '', code, flags=re.IGNORECASE)
+            code = re.sub(r'(?:\r?\n)?`{3,}\s*$', '', code)
+            code = code.strip()
+        return code
+
+    def _build_response_recovery_prefill(self, response_text: str, user_prompt: str):
+        stripped = (response_text or "").rstrip()
+        if not stripped:
+            return "```python\n"
+        if self._is_thought_only_response(response_text):
+            return stripped + "\n\n```python\n"
+        return super()._build_response_recovery_prefill(response_text, user_prompt)
+
+    def _build_initial_prefill(self, user_prompt: str):
+        return "```python\n"
 
     def _build_system_prompt(self) -> str:
         return """You are a Senior Python Developer (Scientific Computing).
@@ -54,7 +69,7 @@ class CoderAgent(BaseAgent):
                 3. Type Safety: Explicitly handle dtype conversions (e.g., `.float()` for float32 consistency)
                 4. NEVER output the entire file - ONLY the modified segment matching the target type.
                 5. **MANDATORY**: You MUST write the actual implementation logic. DO NOT return `pass` or `TODO` comments. You are the IMPLEMENTER. Replace existing `pass` with real code.
-                6. **DATA FILES**: Load input data from `data/` directory (e.g., `np.load('data/raw_data.npz')` and access keys). Load physical parameters from `data/meta_data.json`. Save the final result to `output.npz` using `np.savez` — the exact save call and key names are given in the data_layout context. Do NOT assume any files exist outside `data/`.
+                6. **DATA FILES / OUTPUT CONTRACT**: Load input data only from files listed in the data_layout / runtime contract. For legacy tasks this usually means `data/` and saving `output.npz`; for AutoSkill tasks read `visible_data/cases.json`, iterate cases, read public case inputs, and save `outputs/{case_id}.npz`. Do NOT read private paths such as `evaluation/`, `evaluation/data/`, `std_code/`, or hidden ground truth files. Save arrays with the exact keys, shapes, dtypes, and paths specified in data_layout.
                 7. **SELF-CONTAINED**: Your code must be fully self-contained. Do NOT import from local project files. Only use installed pip packages and standard library.
                 8. **__init__ IMPLEMENTATION**: When implementing __init__, you MUST set all instance variables. NEVER leave __init__ with just `pass`.
                 9. **API COMPATIBILITY**: When using library functions/classes, do NOT pass keyword arguments you are unsure about. Use only well-documented, standard parameters. If a function call fails with 'unexpected keyword argument', remove that kwarg. Wrap risky API calls in try/except and have a working fallback.
@@ -120,9 +135,15 @@ class CoderAgent(BaseAgent):
         # 构建任务描述
         if target_type == 'function':
             if target_name and target_name.lower() in ('solve', 'run', 'optimize', 'reconstruct'):
+                data_layout = context.get('data_layout', '')
+                save_hint = (
+                    "save outputs according to the runtime contract when checkpointing. "
+                    if "AutoSkill" in data_layout or "outputs/{case_id}.npz" in data_layout
+                    else "save output.npz periodically during the loop. "
+                )
                 task_desc = (
                     f"Implement the function `{target_name}`. "
-                    "This is an optimization/solver function: save output.npz periodically during the loop. "
+                    f"This is an optimization/solver function: {save_hint}"
                     "Do NOT add time.time() budget checks. Use only ASCII characters in print statements."
                 )
             else:
@@ -133,12 +154,21 @@ class CoderAgent(BaseAgent):
             task_desc = "Replace ONLY the import statements at the top of the file"
         elif target_type == 'main_block':
             data_layout = context.get('data_layout', 'data/raw_data.npz (input), data/meta_data.json (parameters)')
-            task_desc = (
-                f"Replace ONLY the code inside `if __name__ == '__main__':` block. Data layout: {data_layout}. "
-                "SAVE result to `output.npz` using the exact np.savez call given in the data_layout above. "
-                "Also save output.npz periodically inside the optimization loop (every N iterations). "
-                "Do NOT add time.time() budget checks. Use only ASCII characters in print statements."
-            )
+            if "AutoSkill" in data_layout or "outputs/{case_id}.npz" in data_layout:
+                task_desc = (
+                    f"Replace ONLY the code inside `if __name__ == '__main__':` block. Data layout: {data_layout}. "
+                    "Create `outputs/`, read `visible_data/cases.json`, iterate every case, load only public case files, "
+                    "and save each result to `outputs/{case_id}.npz` with the exact schema keys/shapes/dtypes. "
+                    "Do NOT read evaluation/, evaluation/data/, std_code/, or ground truth files. "
+                    "Use only ASCII characters in print statements."
+                )
+            else:
+                task_desc = (
+                    f"Replace ONLY the code inside `if __name__ == '__main__':` block. Data layout: {data_layout}. "
+                    "SAVE result to `output.npz` using the exact np.savez call given in the data_layout above. "
+                    "Also save output.npz periodically inside the optimization loop (every N iterations). "
+                    "Do NOT add time.time() budget checks. Use only ASCII characters in print statements."
+                )
 
         else:
             data_layout = context.get('data_layout', '')
@@ -195,8 +225,8 @@ Task: {task_desc}
 
 Output ONLY the exact code segment to replace/insert - nothing else.
 CRITICAL REMINDERS:
-- Data layout: {context.get('data_layout', 'data/raw_data.npz for input, data/meta_data.json for parameters')}. Save final result to `output.npz` using np.savez (exact call in data_layout above).
-- Only use files listed in the data layout above. Do NOT assume other files exist.
+- Data layout / runtime contract: {context.get('data_layout', 'data/raw_data.npz for input, data/meta_data.json for parameters')}. Save final result exactly according to this contract.
+- Only use files listed in the data layout above. Do NOT assume other files exist. For AutoSkill tasks, never read evaluation/, evaluation/data/, std_code/, or hidden ground truth files.
 - __init__ MUST have real implementation with self.xxx = ... (NEVER just pass).
 - All numerical arrays should be np.float64 or np.float32 (avoid object arrays).
 - HYPERPARAMETER FIDELITY: Use EXACTLY the hyperparameter values specified in the Plan. Do NOT add adaptive/warm-start features not in the Plan.
@@ -223,8 +253,12 @@ CRITICAL REMINDERS:
             if '+=' in code and '-=' not in code:
                 warnings.append("Plan specifies subtraction/minus but code only uses +=. Check operator signs.")
 
-        # 2. Normalization check: if plan mentions normalize/per-pixel/n_pixels
-        if re.search(r'(normaliz|per.pixel|n_pixels|divide by.*pixel)', plan_lower):
+        # 2. Pixel-loss normalization check. Do not treat generic spectrum/max
+        # normalization as a missing pixel-count division requirement.
+        if re.search(
+            r'(per[-\s]?pixel|n_pixels|num_pixels|number of pixels|pixel count|divide by.*pixels?)',
+            plan_lower,
+        ):
             if 'n_pixels' not in code and '/ n' not in code and '/n_' not in code and '/ num' not in code:
                 warnings.append("Plan specifies normalization but code may be missing division by pixel count.")
 
@@ -321,8 +355,10 @@ CRITICAL REMINDERS:
 
                 # Plan compliance check (generic: sign, normalization, smooth masks)
                 plan_text = context.get('plan', '')
-                if plan_text and attempt < max_retries - 1:
-                    compliance_warnings = self._check_plan_compliance(result, plan_text)
+                compliance_target = target_type != 'imports' and target_name != '__init__'
+                if plan_text and attempt < max_retries - 1 and compliance_target:
+                    compliance_code = result if target_type in {'full_rewrite', 'main_block', 'class'} else new_code
+                    compliance_warnings = self._check_plan_compliance(compliance_code, plan_text)
                     if compliance_warnings:
                         print(f"[CoderAgent] Plan compliance warnings: {compliance_warnings}")
                         current_feedback = context_for_llm.get('feedback')
